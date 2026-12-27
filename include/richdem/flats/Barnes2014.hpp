@@ -491,6 +491,7 @@ void GetFlatMask(
   @param[in]     &flat_mask   A mask from GetFlatMask()
   @param[in]     &labels      A grouping from GetFlatMask()
   @param[in,out] &elevations  2D array of elevations
+  @param[in] zero_increment Optional positive elevation step for zero-valued flats
 
   @pre
     1. **flat_mask** contains the number of increments to be applied to each
@@ -508,7 +509,8 @@ template<class U, class FlatInt>
 void ResolveFlatsEpsilon_Barnes2014(
   const Array2D<FlatInt> &flat_mask,
   const Array2D<FlatInt> &labels,
-  Array2D<U>             &elevations
+  Array2D<U>             &elevations,
+  U                      zero_increment = U(0)
 ){
   ProgressBar progress;
 
@@ -542,8 +544,12 @@ void ResolveFlatsEpsilon_Barnes2014(
     //Raise the focal cell locally, then publish it once. Adjacent cells may
     //read it concurrently while checking for invalid elevation alterations.
     U raised = original;
-    for(FlatInt i=0;i<flat_mask(x,y);++i)
-      raised = std::nextafter(raised,std::numeric_limits<U>::infinity());
+    //An optional positive increment avoids subnormal gradients at zero.
+    if(original==U(0) && zero_increment>U(0))
+      raised = static_cast<U>(flat_mask(x,y))*zero_increment;
+    else
+      for(FlatInt i=0;i<flat_mask(x,y);++i)
+        raised = std::nextafter(raised,std::numeric_limits<U>::infinity());
     #pragma omp atomic write
     elevations(x,y) = raised;
 

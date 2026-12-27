@@ -584,3 +584,21 @@ TEST_CASE("64-bit flat masks preserve the existing elevation resolution"){
   REQUIRE(dem(2,2)>5);
   REQUIRE(dem(4,4)==-9999);
 }
+
+TEST_CASE("Flat resolution can avoid subnormal gradients at zero"){
+  Array2D<double> dem = {
+    {9,9,9,9,9},
+    {9,0,0,0,9},
+    {9,0,0,0,9},
+    {9,0,0,0,9},
+    {9,9,-1,9,-9999}
+  };
+  dem.setNoData(-9999);
+  Array2D<int64_t> mask, labels;
+  GetFlatMask(dem,mask,labels);
+  ResolveFlatsEpsilon_Barnes2014(mask,labels,dem,1e-12);
+  REQUIRE(dem(2,2)>=1e-12);
+  REQUIRE(dem(2,2)>dem(2,3));
+  REQUIRE(dem(2,4)==-1);
+  REQUIRE(dem(4,4)==-9999);
+}
