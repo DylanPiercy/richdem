@@ -19,6 +19,8 @@
 
 #include <richdem/common/timer.hpp>
 
+#include <algorithm>
+#include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -37,10 +39,10 @@ namespace richdem {
 ///of the progress bar is shown in ProgressBar.hpp.
 class ProgressBar{
   private:
-    uint32_t total_work_;    ///< Total work to be accomplished
-    uint32_t next_update;   ///< Next point to update the visible progress bar
-    uint32_t call_diff;     ///< Interval between updates in work units
-    uint32_t work_done;
+    uint64_t total_work_;    ///< Total work to be accomplished
+    uint64_t next_update;   ///< Next point to update the visible progress bar
+    uint64_t call_diff;     ///< Interval between updates in work units
+    uint64_t work_done;
     uint16_t old_percent;   ///< Old percentage value (aka: should we update the progress bar) TODO: Maybe that we do not need this
     Timer    timer;         ///< Used for generating ETA
 
@@ -68,12 +70,12 @@ class ProgressBar{
   public:
     ///@brief Start/reset the progress bar.
     ///@param total_work  The amount of work to be completed, usually specified in cells.
-    void start(uint32_t total_work){
+    void start(uint64_t total_work){
       timer = Timer();
       timer.start();
       total_work_ = total_work;
       next_update      = 0;
-      call_diff        = total_work_/200;
+      call_diff        = std::max<uint64_t>(1,total_work_/200);
       old_percent      = 0;
       work_done        = 0;
       clearConsoleLine();
@@ -83,7 +85,7 @@ class ProgressBar{
     ///
     ///Define the global `RICHDEM_NO_PROGRESS` flag to prevent this from having
     ///an effect. Doing so may speed up the program's execution.
-    void update(uint32_t work_done0){
+    void update(uint64_t work_done0){
       #ifdef RICHDEM_NO_PROGRESS
         return;
       #endif
@@ -98,9 +100,11 @@ class ProgressBar{
 
       next_update += call_diff;
 
-      uint16_t percent = (uint8_t)(work_done*num_threads()*100/total_work_);
-      if(percent>100)
-        percent=100;
+      if(total_work_==0)
+        return;
+      //Avoid overflow in the percentage calculation for large rasters.
+      const auto percent = static_cast<uint16_t>(std::min<long double>(
+        100, 100.0L*work_done*num_threads()/total_work_));
       if(percent==old_percent)
         return;
       old_percent=percent;
@@ -137,7 +141,7 @@ class ProgressBar{
       return timer.accumulated();
     }
 
-    uint32_t cellsProcessed() const {
+    uint64_t cellsProcessed() const {
       return work_done;
     }
 };

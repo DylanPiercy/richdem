@@ -24,6 +24,26 @@ Please cite RichDEM (see below).
 Using It
 ========
 
+Resolving flats - TEMP DOCS
+---------------
+
+Build with GDAL enabled and run the standalone flat resolver on an already
+depression-filled single-band DEM with a finite numeric NoData value:
+
+    cmake --build build --target rd_resolve_flats.exe
+    ./build/apps/rd_resolve_flats.exe filled.tif resolved.tif
+
+The output is a Float64 GeoTIFF. The input is not modified. By default, the
+Barnes (2014) epsilon algorithm is used unchanged. For consumers that cannot
+handle subnormal gradients at zero elevation, optionally pass
+`--zero-increment 1e-12`. Choose this increment carefully so that artificial
+gradients do not exceed adjacent higher terrain.
+
+This executable uses 64-bit linear indices and signed 64-bit flat masks and
+labels. It still operates in memory; large DEMs require sufficient RAM for
+the elevation array, masks and queues.
+
+
 Citing It
 ---------
 

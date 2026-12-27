@@ -3,6 +3,7 @@
 #include <richdem/common/constants.hpp>
 #include <richdem/common/Array2D.hpp>
 #include <richdem/common/loaders.hpp>
+#include <richdem/flats/flats.hpp>
 #include <richdem/misc/misc_methods.hpp>
 #include <richdem/richdem.hpp>
 #include <richdem/terrain_generation.hpp>
@@ -541,3 +542,63 @@ TEST_CASE("Array2D serialization"){
   CHECK(original.metadata == recovered.metadata);
 }
 #endif
+
+TEST_CASE("Array2D supports raster indices beyond 32 bits"){
+  //Only exercise index arithmetic: this view must not dereference its data.
+  uint8_t dummy = 0;
+  Array2D<uint8_t> arr(&dummy,100000,100000);
+  REQUIRE(arr.size()==10000000000ULL);
+  REQUIRE(arr.xyToI(99999,99999)==9999999999ULL);
+  const auto [x,y] = arr.iToxy(9999999999ULL);
+  REQUIRE(x==99999);
+  REQUIRE(y==99999);
+  REQUIRE(arr.nToI(9999999999ULL,-1,0)==9999999998ULL);
+  REQUIRE(arr.nToI(9999999999ULL,1,0)==arr.NO_I);
+
+  Array2D<int32_t> mask, labels;
+  REQUIRE_THROWS_AS(GetFlatMask(arr,mask,labels),std::overflow_error);
+}
+
+TEST_CASE("64-bit flat masks preserve the existing elevation resolution"){
+  Array2D<double> dem = {
+    {9,9,9,9,9},
+    {9,5,5,5,9},
+    {9,5,5,5,9},
+    {9,5,5,5,9},
+    {9,9,4,9,-9999}
+  };
+  dem.setNoData(-9999);
+  Array2D<double> expected = dem;
+  Array2D<int32_t> mask32, labels32;
+  Array2D<int64_t> mask64, labels64;
+  GetFlatMask(dem,mask32,labels32);
+  GetFlatMask(dem,mask64,labels64);
+  for(Array2D<double>::i_t i=0;i<dem.size();++i){
+    REQUIRE(mask32(i)==mask64(i));
+    REQUIRE(labels32(i)==labels64(i));
+  }
+  ResolveFlatsEpsilon_Barnes2014(mask32,labels32,expected);
+  ResolveFlatsEpsilon(dem);
+  for(Array2D<double>::i_t i=0;i<dem.size();++i)
+    REQUIRE(dem(i)==expected(i));
+  REQUIRE(dem(2,2)>5);
+  REQUIRE(dem(4,4)==-9999);
+}
+
+TEST_CASE("Flat resolution can avoid subnormal gradients at zero"){
+  Array2D<double> dem = {
+    {9,9,9,9,9},
+    {9,0,0,0,9},
+    {9,0,0,0,9},
+    {9,0,0,0,9},
+    {9,9,-1,9,-9999}
+  };
+  dem.setNoData(-9999);
+  Array2D<int64_t> mask, labels;
+  GetFlatMask(dem,mask,labels);
+  ResolveFlatsEpsilon_Barnes2014(mask,labels,dem,1e-12);
+  REQUIRE(dem(2,2)>=1e-12);
+  REQUIRE(dem(2,2)>dem(2,3));
+  REQUIRE(dem(2,4)==-1);
+  REQUIRE(dem(4,4)==-9999);
+}

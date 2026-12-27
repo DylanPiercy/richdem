@@ -1,0 +1,97 @@
+#include <richdem/common/Array2D.hpp>
+#include <richdem/flats/flats.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+using namespace richdem;
+namespace fs = std::filesystem;
+
+static void PrintUsage(const char *program){
+  std::cerr << "Resolve drainable flats in a depression-filled DEM.\n"
+            << program << " <Input> <Output> [--zero-increment <value>]\n"
+            << "Writes a Float64 GeoTIFF without changing the input.\n"
+            << "Optional zero increment replaces subnormal epsilon steps at 0.\n";
+}
+
+int main(int argc, char **argv){
+  if(argc==2 && std::string(argv[1])=="--help"){
+    PrintUsage(argv[0]);
+    return 0;
+  }
+
+  if(argc!=3 && argc!=5){
+    PrintUsage(argv[0]);
+    return 1;
+  }
+
+  #ifndef USEGDAL
+  std::cerr << "RichDEM must be compiled with GDAL for this executable.\n";
+  return 1;
+  #else
+  try {
+    double zero_increment = 0;
+    if(argc==5){
+      if(std::string(argv[3])!="--zero-increment")
+        throw std::runtime_error("Unknown option: "+std::string(argv[3]));
+
+      const std::string value = argv[4];
+      std::size_t parsed = 0;
+      zero_increment = std::stod(value,&parsed);
+      if(parsed!=value.size() || !std::isfinite(zero_increment) || zero_increment<=0)
+        throw std::runtime_error("Zero increment must be a finite positive number.");
+    }
+
+    const fs::path input = argv[1];
+    const fs::path output = argv[2];
+    if(fs::weakly_canonical(input)==fs::weakly_canonical(output)
+       || (fs::exists(output) && fs::equivalent(input,output)))
+      throw std::runtime_error("Input and output must be different files.");
+
+    //RichDEM uses the raster's numeric NoData marker, not a separate mask.
+    GDALAllRegister();
+    {
+      std::unique_ptr<GDALDataset,decltype(&GDALClose)> source(
+        static_cast<GDALDataset*>(GDALOpen(input.string().c_str(),GA_ReadOnly)),
+        GDALClose);
+      if(!source || source->GetRasterCount()!=1)
+        throw std::runtime_error("Input must be an accessible single-band DEM.");
+      int has_nodata = 0;
+      const double nodata = source->GetRasterBand(1)->GetNoDataValue(&has_nodata);
+      if(!has_nodata || !std::isfinite(nodata))
+        throw std::runtime_error("Input must define a finite numeric NoData value.");
+    }
+
+    //Float64 retains the epsilon gradients and preserves the spatial metadata.
+    std::cout << "Reading DEM...\n" << std::flush;
+    Array2D<double> elevations(input.string());
+    for(Array2D<double>::i_t i=0;i<elevations.size();++i)
+      if(!std::isfinite(elevations(i)))
+        throw std::runtime_error("Input contains non-finite elevations.");
+
+    std::cout << "Resolving flats...\n" << std::flush;
+    if(zero_increment==0){
+      ResolveFlatsEpsilon(elevations);
+    } else {
+      Array2D<int64_t> flat_mask, labels;
+      GetFlatMask(elevations,flat_mask,labels);
+      ResolveFlatsEpsilon_Barnes2014(flat_mask,labels,elevations,zero_increment);
+    }
+
+    for(Array2D<double>::i_t i=0;i<elevations.size();++i)
+      if(!std::isfinite(elevations(i)))
+        throw std::runtime_error("Flat resolution produced non-finite elevations.");
+
+    std::cout << "Saving resolved DEM...\n" << std::flush;
+    elevations.saveGDAL(output.string(),"Barnes (2014) flat resolution");
+    return 0;
+  } catch(const std::exception &error){
+    std::cerr << "Flat resolution failed: " << error.what() << '\n';
+    return 1;
+  }
+  #endif
+}

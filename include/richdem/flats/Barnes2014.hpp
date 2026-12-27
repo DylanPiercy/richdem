@@ -20,6 +20,9 @@
 #include <queue>
 #include <cmath>
 #include <limits>
+#include <cstdint>
+#include <stdexcept>
+#include <type_traits>
 
 namespace richdem {
 
@@ -58,17 +61,18 @@ namespace richdem {
        to each cell to form a gradient away from higher terrain; cells not in a
        flat will have a value of 0.
 */
-static void BuildAwayGradient(
+template<class FlatInt>
+static void BuildAwayGradient_Barnes2014(
   const Array2D<int8_t>    &flats,
-  Array2D<int32_t>         &flat_mask,
+  Array2D<FlatInt>         &flat_mask,
   std::deque<GridCell>     &high_edges,
-  std::vector<int>         &flat_height,
-  const Array2D<int32_t>   &labels
+  std::vector<FlatInt>     &flat_height,
+  const Array2D<FlatInt>   &labels
 ){
   Timer timer;
   timer.start();
 
-  int loops = 1;
+  FlatInt loops = 1;
   GridCell iteration_marker(-1,-1);
 
   RDLOG_PROGRESS<<"Performing Barnes flat resolution's away gradient...";
@@ -117,7 +121,7 @@ static void BuildAwayGradient(
   The queue of low-edge cells developed in FindFlatEdges() is copied
   into the procedure. A breadth-first expansion labels cells by their
   distance away from terrain of lower elevation. This is combined with
-  the gradient from BuildAwayGradient() to give the final increments of
+  the gradient from BuildAwayGradient_Barnes2014() to give the final increments of
   each cell in forming the flat mask.
 
   @param[in]  &flats        2D array indicating flat membership from FindFlats()
@@ -148,17 +152,18 @@ static void BuildAwayGradient(
        terrain with the gradient towards lower terrain; cells not in a flat
        have a value of 0.
 */
-static void BuildTowardsCombinedGradient(
+template<class FlatInt>
+static void BuildTowardsCombinedGradient_Barnes2014(
   Array2D<int8_t>        &flats,
-  Array2D<int32_t>       &flat_mask,
+  Array2D<FlatInt>       &flat_mask,
   std::deque<GridCell>   &low_edges,
-  std::vector<int>       &flat_height,
-  const Array2D<int32_t> &labels
+  std::vector<FlatInt>   &flat_height,
+  const Array2D<FlatInt> &labels
 ){
   Timer timer;
   timer.start();
 
-  int loops = 1;
+  FlatInt loops = 1;
   GridCell iteration_marker(-1,-1);
 
 
@@ -240,12 +245,12 @@ static void BuildTowardsCombinedGradient(
        of the same elevation as it (all the cells in the flat to which c
        belongs) will be marked as **label** in **labels**.
 */
-template<class T>
+template<class T, class FlatInt>
 static void LabelFlat(
   const int x0,                 //Cell at the edge of the flat
   const int y0,                 //Cell at the edge of the flat
-  const int label,              //Label to give the flat
-  Array2D<int32_t> &labels,     //Labels array to which label is applied
+  const FlatInt label,          //Label to give the flat
+  Array2D<FlatInt> &labels,     //Labels array to which label is applied
   const Array2D<T> &elevations  //Elevations array, to determine if we are still in the flat
 ){
   //We'll perform a breadth-first traversal on the flat, so we need a queue
@@ -312,13 +317,13 @@ static void FindFlatEdges(
   const Array2D<int8_t> &flats,
   const Array2D<T>      &elevations
 ){
-  int cells_without_flow=0;
+  uint64_t cells_without_flow=0;
   ProgressBar progress;
   RDLOG_PROGRESS<<"Searching for flats...";
 
   progress.start( flats.size() );
 
-  #pragma omp parallel for collapse(2)
+  #pragma omp parallel for collapse(2) reduction(+:cells_without_flow)
   for(int y=0;y<flats.height();y++)
   for(int x=0;x<flats.width();x++){
     ++progress;
@@ -394,12 +399,19 @@ static void FindFlatEdges(
        which is in a flat. Each flat's cells will bear a label unique to that
        flat. A value of 0 means the cell is not part of a flat.
 */
-template <class T>
+template <class T, class FlatInt>
 void GetFlatMask(
   const Array2D<T>         &elevations,
-  Array2D<int32_t>         &flat_mask,
-  Array2D<int32_t>         &labels
+  Array2D<FlatInt>         &flat_mask,
+  Array2D<FlatInt>         &labels
 ){
+  static_assert(std::is_integral<FlatInt>::value && std::is_signed<FlatInt>::value,
+                "Flat masks and labels require a signed integer type.");
+  //The combined gradient can be up to three times the raster cell count.
+  //Reject insufficient mask widths before any arithmetic can overflow.
+  if(elevations.size()>static_cast<uint64_t>((std::numeric_limits<FlatInt>::max()-2)/3))
+    throw std::overflow_error("Raster exceeds the flat mask's integer range.");
+
   Timer timer;
   timer.start();
 
@@ -434,7 +446,7 @@ void GetFlatMask(
   }
 
   RDLOG_PROGRESS<<"Labeling flats...";
-  int group_number=1;
+  FlatInt group_number=1;
   for(const auto &i: low_edges)
     if(labels(i.x,i.y)==0) //If the cell has not already been labeled
       LabelFlat(i.x, i.y, group_number++, labels, elevations);
@@ -453,14 +465,14 @@ void GetFlatMask(
   temp.clear();
 
   RDLOG_MEM_USE<<"The flat height vector will require approximately "
-               <<(group_number*((long)sizeof(int))/1024/1024)
+               <<(static_cast<uint64_t>(group_number)*sizeof(FlatInt)/1024/1024)
                <<"MB of RAM.";
 
   RDLOG_PROGRESS<<"Creating flat height vector...";
-  std::vector<int> flat_height(group_number);
+  std::vector<FlatInt> flat_height(group_number);
 
-  BuildAwayGradient           (flats, flat_mask, high_edges, flat_height, labels);
-  BuildTowardsCombinedGradient(flats, flat_mask, low_edges,  flat_height, labels);
+  BuildAwayGradient_Barnes2014           (flats, flat_mask, high_edges, flat_height, labels);
+  BuildTowardsCombinedGradient_Barnes2014(flats, flat_mask, low_edges,  flat_height, labels);
 
   RDLOG_TIME_USE<<"Wall-time = "<<timer.stop()<<" s";
 }
@@ -479,6 +491,7 @@ void GetFlatMask(
   @param[in]     &flat_mask   A mask from GetFlatMask()
   @param[in]     &labels      A grouping from GetFlatMask()
   @param[in,out] &elevations  2D array of elevations
+  @param[in] zero_increment Optional positive elevation step for zero-valued flats
 
   @pre
     1. **flat_mask** contains the number of increments to be applied to each
@@ -492,11 +505,12 @@ void GetFlatMask(
        elevation altered in such a way as to guarantee that its flat does
        drain.
 */
-template<class U>
+template<class U, class FlatInt>
 void ResolveFlatsEpsilon_Barnes2014(
-  const Array2D<int32_t> &flat_mask,
-  const Array2D<int32_t> &labels,
-  Array2D<U>             &elevations
+  const Array2D<FlatInt> &flat_mask,
+  const Array2D<FlatInt> &labels,
+  Array2D<U>             &elevations,
+  U                      zero_increment = U(0)
 ){
   ProgressBar progress;
 
@@ -504,9 +518,9 @@ void ResolveFlatsEpsilon_Barnes2014(
   RDLOG_CITATION<<"Barnes, R., Lehman, C., Mulla, D., 2014a. An efficient assignment of drainage direction over flat surfaces in raster digital elevation models. Computers & Geosciences 62, 128–135. doi:10.1016/j.cageo.2013.01.009";
   progress.start( flat_mask.size() );
 
-  int raise_warn = 0;
+  uint64_t raise_warn = 0;
 
-  #pragma omp parallel for collapse(2)
+  #pragma omp parallel for collapse(2) reduction(+:raise_warn)
   for(int y=1;y<flat_mask.height()-1;y++)
   for(int x=1;x<flat_mask.width()-1;x++){
     ++progress;
@@ -518,13 +532,26 @@ void ResolveFlatsEpsilon_Barnes2014(
     //This array holds information about which cells the focal cell was lower
     //than prior to the focal cell being raised. This is used to check to see if
     //the focal cell has been raised too high.
+    const U original = elevations(x,y);
     bool lower[9];
-    for(int n=1;n<=8;++n)
-      lower[n] = elevations(x,y)<elevations(x+d8x[n],y+d8y[n]);
+    for(int n=1;n<=8;++n){
+      U neighbour;
+      #pragma omp atomic read
+      neighbour = elevations(x+d8x[n],y+d8y[n]);
+      lower[n] = original<neighbour;
+    }
 
-    //Raise the focal cell by the appropriate number of increments
-    for(int i=0;i<flat_mask(x,y);++i)
-      elevations(x,y) = std::nextafter(elevations(x,y),std::numeric_limits<U>::infinity());
+    //Raise the focal cell locally, then publish it once. Adjacent cells may
+    //read it concurrently while checking for invalid elevation alterations.
+    U raised = original;
+    //An optional positive increment avoids subnormal gradients at zero.
+    if(original==U(0) && zero_increment>U(0))
+      raised = static_cast<U>(flat_mask(x,y))*zero_increment;
+    else
+      for(FlatInt i=0;i<flat_mask(x,y);++i)
+        raised = std::nextafter(raised,std::numeric_limits<U>::infinity());
+    #pragma omp atomic write
+    elevations(x,y) = raised;
 
     //Check the surrounding cells to see if we are inappropriately higher than
     //any of them
@@ -536,7 +563,10 @@ void ResolveFlatsEpsilon_Barnes2014(
       if(labels(nx,ny)==labels(x,y))
         continue;
       //This neighbour is higher than me, so it does not matter
-      if(elevations(x,y)<elevations(nx,ny))
+      U neighbour;
+      #pragma omp atomic read
+      neighbour = elevations(nx,ny);
+      if(raised<neighbour)
         continue;
       //I am higher than or of equal elevation to my neighbour, but I was
       //originally lower than my neighbour. This is a problem.
