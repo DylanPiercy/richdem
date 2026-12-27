@@ -37,12 +37,13 @@ inline void CopyMetadata(GDALDataset &source,GDALDataset &target){
     throw std::runtime_error("Could not write DEM metadata.");
 }
 
-inline DatasetPtr CreateDEM(const fs::path &path,Grid grid,GDALDataset &source){
+inline DatasetPtr CreateDEM(const fs::path &path,Grid grid,GDALDataset &source,const std::string &compression="none"){
   auto *driver=GetGDALDriverManager()->GetDriverByName("GTiff");
   if(!driver) throw std::runtime_error("GDAL GeoTIFF driver unavailable.");
   char **options=nullptr;
   options=CSLSetNameValue(options,"BIGTIFF","IF_SAFER");
   options=CSLSetNameValue(options,"TILED","YES");
+  options=CSLSetNameValue(options,"COMPRESS",compression.c_str());
   DatasetPtr result(driver->Create(path.c_str(),grid.width,grid.height,1,GDT_Float64,options),GDALClose);
   CSLDestroy(options);
   if(!result) throw std::runtime_error("Cannot create DEM: "+path.string());
@@ -76,11 +77,11 @@ void ReadElevations(GDALDataset &source,Work &work){
 }
 
 template<class Work>
-void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,double increment){
+void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,double increment,bool validate=false,const std::string &compression="none"){
   // Publish the GeoTIFF only after all writes have succeeded.
   TemporaryFolder staging(fs::absolute(output).parent_path());
   const auto temporary=staging.path()/"result.tif";
-  auto result=CreateDEM(temporary,work.grid,source);
+  auto result=CreateDEM(temporary,work.grid,source,compression);
   RasterBlocks(work.grid,[&](int x,int y,int w,int h){
     std::vector<double> block(static_cast<size_t>(w)*h);
     for(int r=0;r<h;++r)
@@ -89,6 +90,17 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
       const double z=work.resolved(p,increment);
       if(!std::isfinite(z) || (z==work.nodata)!=(work.elevations[p]==work.nodata))
         throw std::runtime_error("Flat resolution produced invalid elevation or NoData.");
+      if(validate && work.elevations[p]!=work.nodata){
+        bool drains=work.grid.edge(p);
+        work.grid.neighbours(p,[&](Index n){
+          if(work.elevations[n]==work.nodata){drains=true;return;}
+          const double neighbour=work.resolved(n,increment);
+          drains=drains || neighbour<z;
+          if(work.elevations[n]>work.elevations[p] && neighbour<=z)
+            throw std::runtime_error("Flat gradient would reverse an existing terrain slope.");
+        });
+        if(!drains) throw std::runtime_error("Unresolved interior flat or depression.");
+      }
       block[static_cast<size_t>(r)*w+c]=z;
     }
     if(result->GetRasterBand(1)->RasterIO(GF_Write,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
@@ -101,7 +113,7 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
 }
 
 inline void ResolveShared(const fs::path &input,const fs::path &output,const fs::path &directory,
-                          double increment,int tile,Execution execution={}){
+                          double increment,int tile,Execution execution={},bool validate=false,const std::string &compression="none"){
   auto source=OpenDEM(input);
   const Grid grid=Geometry(*source);
   std::unique_ptr<Workspace<DiskArray>> work;
@@ -117,7 +129,7 @@ inline void ResolveShared(const fs::path &input,const fs::path &output,const fs:
   work->run();
   if(execution.leader()){
     std::cout<<"Saving resolved DEM..."<<std::endl;
-    WriteResolved(*source,*work,output,increment);
+    WriteResolved(*source,*work,output,increment,validate,compression);
   }
   work.reset();
   execution.sync();
@@ -130,10 +142,10 @@ inline void CheckDisk(const fs::path &input,const fs::path &output,const fs::pat
   RequireDisk(fs::absolute(output).parent_path(),CheckedBytes(grid.size,8,64ULL*1024*1024));
 }
 
-inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment,int tile=1024){
+inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment,int tile=1024,bool validate=false,const std::string &compression="none"){
   CheckDisk(input,output,scratch);
   TemporaryFolder directory(scratch);
-  ResolveShared(input,output,directory.path(),increment,tile);
+  ResolveShared(input,output,directory.path(),increment,tile,{},validate,compression);
 }
 
 }

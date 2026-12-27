@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 
 static void PrintUsage(const char *program){
   std::cerr << "Resolve drainable flats in a depression-filled DEM.\n"
-            << program << " <Input> <Output> [--zero-increment <value>] [--work-dir <directory>] [--tile-size <cells>] [--mpi 1]\n"
+            << program << " <Input> <Output> [--zero-increment <value>] [--work-dir <directory>] [--tile-size <cells>] [--mpi 1] [--validate 1] [--compression <name>]\n"
             << "Writes a Float64 GeoTIFF without changing the input.\n"
             << "Optional zero increment replaces subnormal epsilon steps at 0.\n";
 }
@@ -40,11 +40,19 @@ int main(int argc, char **argv){
     double zero_increment = 0;
     fs::path scratch;
     int tile=1024;
-    bool mpi=false;
+    bool mpi=false,validate=false;
+    std::string compression="none";
     for(int i=3;i<argc;i+=2){
       const std::string option=argv[i],value=argv[i+1];
       if(option=="--work-dir"){
         scratch=fs::absolute(value);
+      } else if(option=="--validate"){
+        if(value!="1") throw std::runtime_error("--validate expects 1.");
+        validate=true;
+      } else if(option=="--compression"){
+        if(value!="none" && value!="deflate" && value!="lzw" && value!="zstd")
+          throw std::runtime_error("Unsupported compression.");
+        compression=value;
       } else if(option=="--mpi"){
         if(value!="1") throw std::runtime_error("--mpi expects 1.");
         mpi=true;
@@ -72,7 +80,7 @@ int main(int argc, char **argv){
     if(mpi){
       if(scratch.empty()) throw std::runtime_error("MPI flat resolution requires --work-dir.");
       #ifdef RICHDEM_FLATS_MPI
-      return scalable::ResolveMPI(argc,argv,input,output,scratch,zero_increment,tile);
+      return scalable::ResolveMPI(argc,argv,input,output,scratch,zero_increment,tile,validate,compression);
       #else
       throw std::runtime_error("Build RichDEM with MPI support first.");
       #endif
@@ -81,9 +89,10 @@ int main(int argc, char **argv){
     if(world && std::stol(world)>1)
       throw std::runtime_error("Pass --mpi 1 when launching multiple MPI ranks.");
     if(!scratch.empty()){
-      scalable::ResolveDisk(input,output,scratch,zero_increment,tile);
+      scalable::ResolveDisk(input,output,scratch,zero_increment,tile,validate,compression);
       return 0;
     }
+    if(validate || compression!="none") throw std::runtime_error("Validation and compression require --work-dir.");
     {
       std::unique_ptr<GDALDataset,decltype(&GDALClose)> source(
         static_cast<GDALDataset*>(GDALOpen(input.string().c_str(),GA_ReadOnly)),

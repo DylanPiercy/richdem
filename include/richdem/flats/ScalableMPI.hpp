@@ -11,7 +11,7 @@ namespace scalable {
 inline void MPIBarrier(){MPI_Barrier(MPI_COMM_WORLD);}
 
 inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::path &output,
-                      const fs::path &scratch,double increment,int tile){
+                      const fs::path &scratch,double increment,int tile,bool validate,const std::string &compression){
   int provided=0;
   MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
   try {
@@ -43,7 +43,7 @@ inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::pat
     MPI_Bcast(&length,1,MPI_INT,0,MPI_COMM_WORLD);
     path.resize(length);
     MPI_Bcast(path.data(),length,MPI_CHAR,0,MPI_COMM_WORLD);
-    ResolveShared(input,output,path,increment,tile,execution);
+    ResolveShared(input,output,path,increment,tile,execution,validate,compression);
     directory.reset();
     MPI_Finalize();
     return 0;
