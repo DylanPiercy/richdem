@@ -135,24 +135,68 @@ class Workspace {
     forTiles([&](Tile tile){cells(tile,[&](Index p){findEdges(p);});});
   }
 
-  // Label equal-elevation components globally, including the non-flat cells
-  // belonging to a drainable flat. Mark on enqueue so the FIFO is O(cells).
-  void label(){
-    for(Index seed=0;seed<grid.size;++seed){
-      if(!(edges[seed]&Low) || labels[seed]) continue;
-      tail=0;
-      labels[seed]=seed+1;
-      queue[tail++]=seed;
-      for(Index head=0;head<tail;++head){
-        const Index p=queue[head];
-        grid.neighbours(p,[&](Index n){
-          if(!labels[n] && state[n]!=Missing && elevations[n]==elevations[seed]){
-            labels[n]=seed+1;
-            queue[tail++]=n;
-          }
-        });
-      }
+  // A disjoint-set forest stored in the label raster. All roots are
+  // globally unique (linear index + 1), including those on tile boundaries.
+  Index root(Index label){
+    while(labels[label-1]!=label){
+      labels[label-1]=labels[labels[label-1]-1];
+      label=labels[label-1];
     }
+    return label;
+  }
+
+  void merge(Index p,Index n){
+    if(!labels[p] || !labels[n] || elevations[p]!=elevations[n]) return;
+    const auto a=root(labels[p]),b=root(labels[n]);
+    if(a!=b) labels[std::max(a,b)-1]=std::min(a,b);
+  }
+
+  void localComponents(){
+    forTiles([&](Tile tile){
+      cells(tile,[&](Index p){labels[p]=state[p]==Missing?0:p+1;});
+      cells(tile,[&](Index p){
+        grid.neighbours(p,[&](Index n){
+          if(n<p && tiles.owner(p)==tiles.owner(n)) merge(p,n);
+        });
+      });
+    });
+  }
+
+  void reconcile(){
+    // Merge the right and bottom seams, including diagonal neighbours.
+    // Only the coordinator modifies the union forest in this phase.
+    for(Index i=0;i<tiles.size();++i){
+      const auto tile=tiles[i];
+      auto seam=[&](Index p){
+        grid.neighbours(p,[&](Index n){
+          if(n>p && tiles.owner(p)!=tiles.owner(n)) merge(p,n);
+        });
+      };
+      if(tile.x+tile.width<grid.width)
+        for(int y=tile.y;y<tile.y+tile.height;++y)
+          seam(static_cast<Index>(y)*grid.width+tile.x+tile.width-1);
+      if(tile.y+tile.height<grid.height)
+        for(int x=tile.x;x<tile.x+tile.width;++x)
+          seam(static_cast<Index>(tile.y+tile.height-1)*grid.width+x);
+      // A downward-left diagonal can leave a tile through its left edge.
+      if(tile.x>0)
+        for(int y=tile.y;y<tile.y+tile.height;++y)
+          seam(static_cast<Index>(y)*grid.width+tile.x);
+    }
+    // Flatten labels once the global union forest is complete. Retain only
+    // components with a true low-edge seed, not fictitious tile edge outlets.
+    for(Index p=0;p<grid.size;++p)
+      if(labels[p]) labels[p]=root(labels[p]);
+    for(Index p=0;p<grid.size;++p)
+      if(labels[p] && (edges[p]&Low)) maximum[labels[p]-1]=1;
+    for(Index p=0;p<grid.size;++p)
+      if(labels[p] && !maximum[labels[p]-1]) labels[p]=0;
+    for(Index p=0;p<grid.size;++p) maximum[p]=0;
+  }
+
+  void label(){
+    localComponents();
+    reconcile();
   }
 
   void distances(Storage<Distance> &dist,uint8_t seed_flag){
