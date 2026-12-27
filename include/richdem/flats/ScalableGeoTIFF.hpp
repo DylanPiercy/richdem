@@ -100,19 +100,40 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
   fs::rename(temporary,output);
 }
 
-inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment,int tile=1024){
+inline void ResolveShared(const fs::path &input,const fs::path &output,const fs::path &directory,
+                          double increment,int tile,Execution execution={}){
   auto source=OpenDEM(input);
   const Grid grid=Geometry(*source);
-  // Arrays consume 50 bytes per cell; reserve extra space for output and metadata.
+  std::unique_ptr<Workspace<DiskArray>> work;
+  if(execution.leader()){
+    work=std::make_unique<Workspace<DiskArray>>(grid,NoData(*source),directory,true,tile,execution);
+    std::cout<<"Reading disk-backed DEM..."<<std::endl;
+    ReadElevations(*source,*work);
+  }
+  execution.sync();
+  if(!execution.leader())
+    work=std::make_unique<Workspace<DiskArray>>(grid,NoData(*source),directory,false,tile,execution);
+  execution.sync();
+  work->run();
+  if(execution.leader()){
+    std::cout<<"Saving resolved DEM..."<<std::endl;
+    WriteResolved(*source,*work,output,increment);
+  }
+  work.reset();
+  execution.sync();
+}
+
+inline void CheckDisk(const fs::path &input,const fs::path &output,const fs::path &scratch){
+  auto source=OpenDEM(input);
+  const Grid grid=Geometry(*source);
   RequireDisk(scratch,CheckedBytes(grid.size,60,128ULL*1024*1024));
   RequireDisk(fs::absolute(output).parent_path(),CheckedBytes(grid.size,8,64ULL*1024*1024));
+}
+
+inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment,int tile=1024){
+  CheckDisk(input,output,scratch);
   TemporaryFolder directory(scratch);
-  Workspace<DiskArray> work(grid,NoData(*source),directory.path(),true,tile);
-  std::cout<<"Reading disk-backed DEM..."<<std::endl;
-  ReadElevations(*source,work);
-  work.run();
-  std::cout<<"Saving resolved DEM..."<<std::endl;
-  WriteResolved(*source,work,output,increment);
+  ResolveShared(input,output,directory.path(),increment,tile);
 }
 
 }

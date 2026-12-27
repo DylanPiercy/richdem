@@ -3,6 +3,7 @@
 #include <richdem/common/ResourceChecks.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -77,12 +78,31 @@ class TileGrid {
   }
 };
 
+// The default executor is single-process. MPI supplies a same-host barrier
+// and each process maps the same scratch arrays.
+struct Execution {
+  int rank=0, ranks=1;
+  void (*barrier)()=nullptr;
+  bool leader() const{return rank==0;}
+  void sync() const{
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if(barrier) barrier();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
+  std::pair<Index,Index> range(Index start,Index end) const{
+    const auto n=end-start, q=n/ranks, r=n%ranks;
+    const auto a=start+q*rank+std::min<Index>(rank,r);
+    return {a,a+q+(static_cast<Index>(rank)<r)};
+  }
+};
+
 template<template<class> class Storage=MemoryArray>
 class Workspace {
  public:
   const Grid grid;
   const double nodata;
   const TileGrid tiles;
+  const Execution execution;
   Storage<double> elevations;
   Storage<uint8_t> state, edges;
   Storage<Index> labels;
@@ -90,8 +110,8 @@ class Workspace {
   Storage<Index> queue;
   Storage<Index> tail;
 
-  Workspace(Grid g,double marker,const fs::path &dir={},bool create=true,int tile=1024):
-    grid(g),nodata(marker),tiles(g,tile),
+  Workspace(Grid g,double marker,const fs::path &dir={},bool create=true,int tile=1024,Execution executor={}):
+    grid(g),nodata(marker),tiles(g,tile),execution(executor),
     elevations(dir/"elevations",g.size,create),
     state(dir/"state",g.size,create),edges(dir/"edges",g.size,create),
     labels(dir/"labels",g.size,create),
@@ -118,8 +138,10 @@ class Workspace {
 
   template<class Function>
   void forTiles(Function f) const{
+    const auto [begin,end]=execution.range(0,tiles.size());
     #pragma omp parallel for schedule(dynamic)
-    for(Index i=0;i<tiles.size();++i) f(tiles[i]);
+    for(Index i=begin;i<end;++i) f(tiles[i]);
+    execution.sync();
   }
 
   template<class Function>
@@ -196,7 +218,8 @@ class Workspace {
 
   void label(){
     localComponents();
-    reconcile();
+    if(execution.leader()) reconcile();
+    execution.sync();
   }
 
   void enqueue(Index p){
@@ -206,7 +229,8 @@ class Workspace {
   }
 
   void distances(Storage<Distance> &dist,uint8_t seed_flag){
-    tail[0]=0;
+    if(execution.leader()) tail[0]=0;
+    execution.sync();
     forTiles([&](Tile tile){
       cells(tile,[&](Index p){
         if(labels[p] && (edges[p]&seed_flag)){
@@ -217,9 +241,11 @@ class Workspace {
     });
     // Level-synchronous global BFS. A tile boundary never terminates a wave.
     Index begin=0,end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
+    execution.sync();
     while(begin<end){
-      #pragma omp parallel for schedule(static) if(end-begin>=4096)
-      for(Index head=begin;head<end;++head){
+      const auto [first,last]=execution.range(begin,end);
+      #pragma omp parallel for schedule(static) if(last-first>=4096)
+      for(Index head=first;head<last;++head){
         const Index p=queue[head];
         grid.neighbours(p,[&](Index n){
           if(state[n]==Flat && labels[n]==labels[p]){
@@ -229,8 +255,10 @@ class Workspace {
           }
         });
       }
+      execution.sync();
       begin=end;
       end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
+      execution.sync();
     }
   }
 

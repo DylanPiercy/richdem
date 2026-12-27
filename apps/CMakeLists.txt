@@ -48,4 +48,9 @@ target_link_libraries(rd_resolve_flats.exe             richdem)
 target_link_libraries(rd_taudem_d8_to_richdem_d8.exe  richdem)
 target_link_libraries(rd_terrain_property.exe         richdem)
 
+if(MPI_CXX_FOUND)
+  target_link_libraries(rd_resolve_flats.exe MPI::MPI_CXX)
+  target_compile_definitions(rd_resolve_flats.exe PRIVATE RICHDEM_FLATS_MPI)
+endif()
+
 install(TARGETS rd_resolve_flats.exe RUNTIME DESTINATION bin)

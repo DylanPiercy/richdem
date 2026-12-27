@@ -1,6 +1,7 @@
 #include <richdem/common/Array2D.hpp>
 #include <richdem/common/ResourceChecks.hpp>
 #include <richdem/flats/ScalableGeoTIFF.hpp>
+#include <richdem/flats/ScalableMPI.hpp>
 #include <richdem/flats/flats.hpp>
 
 #include <cmath>
@@ -15,7 +16,7 @@ namespace fs = std::filesystem;
 
 static void PrintUsage(const char *program){
   std::cerr << "Resolve drainable flats in a depression-filled DEM.\n"
-            << program << " <Input> <Output> [--zero-increment <value>] [--work-dir <directory>] [--tile-size <cells>]\n"
+            << program << " <Input> <Output> [--zero-increment <value>] [--work-dir <directory>] [--tile-size <cells>] [--mpi 1]\n"
             << "Writes a Float64 GeoTIFF without changing the input.\n"
             << "Optional zero increment replaces subnormal epsilon steps at 0.\n";
 }
@@ -39,10 +40,14 @@ int main(int argc, char **argv){
     double zero_increment = 0;
     fs::path scratch;
     int tile=1024;
+    bool mpi=false;
     for(int i=3;i<argc;i+=2){
       const std::string option=argv[i],value=argv[i+1];
       if(option=="--work-dir"){
         scratch=fs::absolute(value);
+      } else if(option=="--mpi"){
+        if(value!="1") throw std::runtime_error("--mpi expects 1.");
+        mpi=true;
       } else if(option=="--tile-size"){
         std::size_t parsed=0;
         tile=std::stoi(value,&parsed);
@@ -64,6 +69,17 @@ int main(int argc, char **argv){
 
     //RichDEM uses the raster's numeric NoData marker, not a separate mask.
     GDALAllRegister();
+    if(mpi){
+      if(scratch.empty()) throw std::runtime_error("MPI flat resolution requires --work-dir.");
+      #ifdef RICHDEM_FLATS_MPI
+      return scalable::ResolveMPI(argc,argv,input,output,scratch,zero_increment,tile);
+      #else
+      throw std::runtime_error("Build RichDEM with MPI support first.");
+      #endif
+    }
+    const char *world=std::getenv("OMPI_COMM_WORLD_SIZE");
+    if(world && std::stol(world)>1)
+      throw std::runtime_error("Pass --mpi 1 when launching multiple MPI ranks.");
     if(!scratch.empty()){
       scalable::ResolveDisk(input,output,scratch,zero_increment,tile);
       return 0;
