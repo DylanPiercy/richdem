@@ -1,4 +1,5 @@
 #include <richdem/common/Array2D.hpp>
+#include <richdem/common/ResourceChecks.hpp>
 #include <richdem/flats/flats.hpp>
 
 #include <cmath>
@@ -64,6 +65,10 @@ int main(int argc, char **argv){
       const double nodata = source->GetRasterBand(1)->GetNoDataValue(&has_nodata);
       if(!has_nodata || !std::isfinite(nodata))
         throw std::runtime_error("Input must define a finite numeric NoData value.");
+      const uint64_t cells = static_cast<uint64_t>(source->GetRasterXSize())*source->GetRasterYSize();
+      // Includes working arrays and a conservative allowance for legacy queues.
+      RequireMemory(CheckedBytes(cells,128,256ULL*1024*1024));
+      RequireDisk(fs::absolute(output).parent_path(),CheckedBytes(cells,8,64ULL*1024*1024));
     }
 
     //Float64 retains the epsilon gradients and preserves the spatial metadata.

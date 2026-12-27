@@ -602,3 +602,13 @@ TEST_CASE("Flat resolution can avoid subnormal gradients at zero"){
   REQUIRE(dem(2,4)==-1);
   REQUIRE(dem(4,4)==-9999);
 }
+
+#include <richdem/common/ResourceChecks.hpp>
+
+TEST_CASE("Flat resolver resource preflight"){
+  REQUIRE(CheckedBytes(10,25,100)==350);
+  REQUIRE_THROWS_AS(CheckedBytes(UINT64_MAX,25),std::overflow_error);
+  REQUIRE_NOTHROW(RequireMemory(750,1000));
+  REQUIRE_THROWS_AS(RequireMemory(751,1000),std::runtime_error);
+  REQUIRE_THROWS_AS(RequireMemory(1,0),std::runtime_error);
+}
