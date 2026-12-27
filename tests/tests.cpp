@@ -637,3 +637,32 @@ TEST_CASE("Disk-backed flat arrays share data without owning RAM"){
   scalable::DiskArray<uint64_t> b(directory.path()/"array",100,false);
   REQUIRE(b[99]==UINT64_C(5000000000));
 }
+
+TEST_CASE("Disk-backed Barnes gradients match in-memory gradients"){
+  for(double elevation:{-5.0,0.0,10.0}){
+    scalable::TemporaryFolder directory(std::filesystem::temp_directory_path());
+    scalable::Workspace<scalable::DiskArray> work({37,19},-9999,directory.path());
+    Array2D<double> reference(37,19,elevation+10);
+    reference.setNoData(-9999);
+    for(int y=1;y<18;++y)
+    for(int x=1;x<36;++x) reference(x,y)=elevation;
+    reference(0,9)=elevation-1;
+    reference(20,5)=-9999;
+    for(uint64_t i=0;i<reference.size();++i) work.elevations[i]=reference(i);
+    ResolveFlatsEpsilon(reference);
+    work.run();
+    for(uint64_t i=0;i<reference.size();++i) REQUIRE(work.resolved(i,0)==reference(i));
+    REQUIRE(work.rank(9*37+15)>0);
+    REQUIRE(work.resolved(5*37+20,1e-12)==-9999);
+  }
+}
+
+TEST_CASE("Flat rank stepping matches repeated nextafter"){
+  for(double original:{-5.0,-std::numeric_limits<double>::denorm_min(),-0.0,0.0,5.0}){
+    double expected=original;
+    for(int n=1;n<50;++n){
+      expected=std::nextafter(expected,std::numeric_limits<double>::infinity());
+      REQUIRE(scalable::Workspace<>::raise(original,n,0)==expected);
+    }
+  }
+}
