@@ -602,3 +602,97 @@ TEST_CASE("Flat resolution can avoid subnormal gradients at zero"){
   REQUIRE(dem(2,4)==-1);
   REQUIRE(dem(4,4)==-9999);
 }
+
+#include <richdem/common/ResourceChecks.hpp>
+
+TEST_CASE("Flat resolver resource preflight"){
+  REQUIRE(CheckedBytes(10,25,100)==350);
+  REQUIRE_THROWS_AS(CheckedBytes(UINT64_MAX,25),std::overflow_error);
+  REQUIRE_NOTHROW(RequireMemory(750,1000));
+  REQUIRE_THROWS_AS(RequireMemory(751,1000),std::runtime_error);
+  REQUIRE_THROWS_AS(RequireMemory(1,0),std::runtime_error);
+}
+
+#include <richdem/flats/ScalableFlats.hpp>
+
+TEST_CASE("Storage independent flat resolution agrees with Barnes"){
+  Array2D<double> dem = {
+    {9,9,9,9,9},{9,5,5,5,9},{9,5,5,5,9},{9,5,5,5,9},{9,9,4,9,-9999}
+  };
+  dem.setNoData(-9999);
+  scalable::Workspace<> ws({5,5},-9999);
+  for(uint64_t i=0;i<dem.size();++i) ws.elevations[i]=dem(i);
+  ws.run();
+  ResolveFlatsEpsilon(dem);
+  for(uint64_t i=0;i<dem.size();++i) REQUIRE(ws.resolved(i,0)==dem(i));
+}
+
+#include <richdem/common/DiskArray.hpp>
+
+TEST_CASE("Disk-backed flat arrays share data without owning RAM"){
+  scalable::TemporaryFolder directory(std::filesystem::temp_directory_path());
+  scalable::DiskArray<uint64_t> a(directory.path()/"array",100);
+  REQUIRE(a[99]==0);
+  a[99]=UINT64_C(5000000000);
+  scalable::DiskArray<uint64_t> b(directory.path()/"array",100,false);
+  REQUIRE(b[99]==UINT64_C(5000000000));
+}
+
+TEST_CASE("Disk-backed Barnes gradients match in-memory gradients"){
+  for(double elevation:{-5.0,0.0,10.0}){
+    scalable::TemporaryFolder directory(std::filesystem::temp_directory_path());
+    scalable::Workspace<scalable::DiskArray> work({37,19},-9999,directory.path());
+    Array2D<double> reference(37,19,elevation+10);
+    reference.setNoData(-9999);
+    for(int y=1;y<18;++y)
+    for(int x=1;x<36;++x) reference(x,y)=elevation;
+    reference(0,9)=elevation-1;
+    reference(20,5)=-9999;
+    for(uint64_t i=0;i<reference.size();++i) work.elevations[i]=reference(i);
+    ResolveFlatsEpsilon(reference);
+    work.run();
+    for(uint64_t i=0;i<reference.size();++i) REQUIRE(work.resolved(i,0)==reference(i));
+    REQUIRE(work.rank(9*37+15)>0);
+    REQUIRE(work.resolved(5*37+20,1e-12)==-9999);
+  }
+}
+
+TEST_CASE("Flat rank stepping matches repeated nextafter"){
+  for(double original:{-5.0,-std::numeric_limits<double>::denorm_min(),-0.0,0.0,5.0}){
+    double expected=original;
+    for(int n=1;n<50;++n){
+      expected=std::nextafter(expected,std::numeric_limits<double>::infinity());
+      REQUIRE(scalable::Workspace<>::raise(original,n,0)==expected);
+    }
+  }
+}
+
+TEST_CASE("Cross-tile flats are independent of tile size and preserve NoData"){
+  Array2D<double> reference(41,27,30);
+  reference.setNoData(-9999);
+  for(int y=1;y<26;++y)
+  for(int x=1;x<40;++x) reference(x,y)=0;
+  reference(0,13)=-1;
+  reference(18,15)=-9999;
+  reference(19,15)=-9999;
+  reference(9,6)=15;
+  auto expected=reference;
+  Array2D<int64_t> mask,labels;
+  GetFlatMask(expected,mask,labels);
+  ResolveFlatsEpsilon_Barnes2014(mask,labels,expected,1e-12);
+
+  for(int size:{1,2,3,7,16,128}){
+    scalable::Workspace<> work({41,27},-9999,{},true,size);
+    for(uint64_t i=0;i<reference.size();++i) work.elevations[i]=reference(i);
+    work.run();
+    for(uint64_t i=0;i<reference.size();++i) REQUIRE(work.resolved(i,1e-12)==expected(i));
+    for(uint64_t i=0;i<reference.size();++i){
+      if(work.elevations[i]==-9999 || work.grid.edge(i)) continue;
+      bool drains=false;
+      work.grid.neighbours(i,[&](uint64_t n){
+        drains=drains || work.elevations[n]==-9999 || work.resolved(n,1e-12)<work.resolved(i,1e-12);
+      });
+      REQUIRE(drains);
+    }
+  }
+}

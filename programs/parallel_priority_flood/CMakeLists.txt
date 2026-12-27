@@ -12,6 +12,7 @@ find_package(Boost COMPONENTS iostreams)
 add_executable(parallel_pf.exe main.cpp)
 target_include_directories(parallel_pf.exe PRIVATE .)
 target_link_libraries(parallel_pf.exe PRIVATE MPI::MPI_CXX richdem)
+install(TARGETS parallel_pf.exe RUNTIME DESTINATION bin)
 target_compile_features(parallel_pf.exe
   PUBLIC
     cxx_auto_type
