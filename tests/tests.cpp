@@ -626,3 +626,14 @@ TEST_CASE("Storage independent flat resolution agrees with Barnes"){
   ResolveFlatsEpsilon(dem);
   for(uint64_t i=0;i<dem.size();++i) REQUIRE(ws.resolved(i,0)==dem(i));
 }
+
+#include <richdem/common/DiskArray.hpp>
+
+TEST_CASE("Disk-backed flat arrays share data without owning RAM"){
+  scalable::TemporaryFolder directory(std::filesystem::temp_directory_path());
+  scalable::DiskArray<uint64_t> a(directory.path()/"array",100);
+  REQUIRE(a[99]==0);
+  a[99]=UINT64_C(5000000000);
+  scalable::DiskArray<uint64_t> b(directory.path()/"array",100,false);
+  REQUIRE(b[99]==UINT64_C(5000000000));
+}
