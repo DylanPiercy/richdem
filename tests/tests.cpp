@@ -612,3 +612,17 @@ TEST_CASE("Flat resolver resource preflight"){
   REQUIRE_THROWS_AS(RequireMemory(751,1000),std::runtime_error);
   REQUIRE_THROWS_AS(RequireMemory(1,0),std::runtime_error);
 }
+
+#include <richdem/flats/ScalableFlats.hpp>
+
+TEST_CASE("Storage independent flat resolution agrees with Barnes"){
+  Array2D<double> dem = {
+    {9,9,9,9,9},{9,5,5,5,9},{9,5,5,5,9},{9,5,5,5,9},{9,9,4,9,-9999}
+  };
+  dem.setNoData(-9999);
+  scalable::Workspace<> ws({5,5},-9999);
+  for(uint64_t i=0;i<dem.size();++i) ws.elevations[i]=dem(i);
+  ws.run();
+  ResolveFlatsEpsilon(dem);
+  for(uint64_t i=0;i<dem.size();++i) REQUIRE(ws.resolved(i,0)==dem(i));
+}

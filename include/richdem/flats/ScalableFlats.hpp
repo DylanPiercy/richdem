@@ -1,0 +1,184 @@
+#pragma once
+
+#include <richdem/common/ResourceChecks.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <vector>
+
+namespace richdem {
+namespace scalable {
+
+using Index = uint64_t;
+using Distance = int64_t;
+namespace fs = std::filesystem;
+
+enum : uint8_t { Missing=0, Land=1, Flat=2, Low=1, High=2 };
+
+struct Grid {
+  const int width, height;
+  const Index size;
+
+  Grid(int w,int h):width(w),height(h),size(CheckedBytes(w,h)){
+    if(w<=0 || h<=0 || size>static_cast<Index>((INT64_MAX-2)/3))
+      throw std::invalid_argument("Invalid flat resolver dimensions.");
+  }
+
+  bool edge(Index i) const {
+    return i<static_cast<Index>(width) || i>=size-width || i%width==0 || i%width==width-1;
+  }
+
+  template<class Function>
+  void neighbours(Index i,Function f) const {
+    const int x=i%width,y=i/width;
+    for(int dy=-1;dy<=1;++dy)
+    for(int dx=-1;dx<=1;++dx){
+      if((dx || dy) && x+dx>=0 && x+dx<width && y+dy>=0 && y+dy<height)
+        f(static_cast<Index>(y+dy)*width+x+dx);
+    }
+  }
+};
+
+template<class T>
+class MemoryArray {
+  std::vector<T> data_;
+ public:
+  MemoryArray(const fs::path &,Index n,bool=true):data_(n){}
+  T &operator[](Index i){return data_[i];}
+  const T &operator[](Index i) const{return data_[i];}
+  T *data(){return data_.data();}
+};
+
+template<template<class> class Storage=MemoryArray>
+class Workspace {
+ public:
+  const Grid grid;
+  const double nodata;
+  Storage<double> elevations;
+  Storage<uint8_t> state, edges;
+  Storage<Index> labels;
+  Storage<Distance> away,toward,maximum;
+  std::vector<Index> queue;
+
+  Workspace(Grid g,double marker,const fs::path &dir={},bool create=true):
+    grid(g),nodata(marker),
+    elevations(dir/"elevations",g.size,create),
+    state(dir/"state",g.size,create),edges(dir/"edges",g.size,create),
+    labels(dir/"labels",g.size,create),
+    away(dir/"away",g.size,create),toward(dir/"toward",g.size,create),
+    maximum(dir/"maximum",g.size,create){}
+
+  void classify(Index p){
+    const double z=elevations[p];
+    if(z==nodata){state[p]=Missing;return;}
+    bool has_flow=grid.edge(p);
+    grid.neighbours(p,[&](Index n){has_flow=has_flow || elevations[n]==nodata || elevations[n]<z;});
+    state[p]=has_flow?Land:Flat;
+  }
+
+  void findEdges(Index p){
+    uint8_t flag=0;
+    if(state[p]!=Missing)
+      grid.neighbours(p,[&](Index n){
+        if(state[p]==Land && state[n]==Flat && elevations[p]==elevations[n]) flag|=Low;
+        if(state[p]==Flat && elevations[n]>elevations[p]) flag|=High;
+      });
+    edges[p]=flag;
+  }
+
+  void detect(){
+    for(Index p=0;p<grid.size;++p) classify(p);
+    for(Index p=0;p<grid.size;++p) findEdges(p);
+  }
+
+  // Label equal-elevation components globally, including the non-flat cells
+  // belonging to a drainable flat. Mark on enqueue so the FIFO is O(cells).
+  void label(){
+    for(Index seed=0;seed<grid.size;++seed){
+      if(!(edges[seed]&Low) || labels[seed]) continue;
+      queue.clear();
+      labels[seed]=seed+1;
+      queue.push_back(seed);
+      for(Index head=0;head<queue.size();++head){
+        const Index p=queue[head];
+        grid.neighbours(p,[&](Index n){
+          if(!labels[n] && state[n]!=Missing && elevations[n]==elevations[seed]){
+            labels[n]=seed+1;
+            queue.push_back(n);
+          }
+        });
+      }
+    }
+  }
+
+  void distances(Storage<Distance> &dist,uint8_t seed_flag){
+    queue.clear();
+    for(Index p=0;p<grid.size;++p){
+      if(labels[p] && (edges[p]&seed_flag)){
+        dist[p]=1;
+        queue.push_back(p);
+      }
+    }
+    for(Index head=0;head<queue.size();++head){
+      const Index p=queue[head];
+      grid.neighbours(p,[&](Index n){
+        if(state[n]==Flat && labels[n]==labels[p] && !dist[n]){
+          dist[n]=dist[p]+1;
+          queue.push_back(n);
+        }
+      });
+    }
+  }
+
+  void gradients(){
+    distances(away,High);
+    distances(toward,Low);
+    for(Index p=0;p<grid.size;++p)
+      if(labels[p]) maximum[labels[p]-1]=std::max(maximum[labels[p]-1],away[p]);
+  }
+
+  Distance rank(Index p) const {
+    if(grid.edge(p) || !labels[p] || !toward[p]) return 0;
+    return 2*toward[p]+(away[p]?maximum[labels[p]-1]-away[p]:0);
+  }
+
+  // Advance by a number of representable Float64 steps in constant time.
+  // This is equivalent to repeated nextafter toward +infinity for finite values.
+  static double raise(double z,Distance steps,double zero_increment){
+    if(!steps) return z;
+    if(z==0 && zero_increment>0) return static_cast<double>(steps)*zero_increment;
+    static_assert(sizeof(double)==sizeof(uint64_t) && std::numeric_limits<double>::is_iec559);
+    constexpr uint64_t sign=1ULL<<63, infinity=0x7ff0000000000000ULL;
+    uint64_t bits;
+    std::memcpy(&bits,&z,sizeof(bits));
+    uint64_t count=steps;
+    if(bits&sign){
+      const auto magnitude=bits&~sign;
+      if(count<=magnitude) bits=sign|(magnitude-count);
+      else bits=count-magnitude;
+    } else {
+      if(count>=infinity-bits) throw std::overflow_error("Flat gradient exceeds finite Float64.");
+      bits+=count;
+    }
+    if(!(bits&sign) && bits>=infinity) throw std::overflow_error("Flat gradient exceeds finite Float64.");
+    std::memcpy(&z,&bits,sizeof(z));
+    return z;
+  }
+
+  double resolved(Index p,double zero_increment) const {
+    return raise(elevations[p],rank(p),zero_increment);
+  }
+
+  void run(){
+    detect();
+    label();
+    gradients();
+  }
+};
+
+}
+}
