@@ -88,7 +88,7 @@ class Workspace {
   Storage<Index> labels;
   Storage<Distance> away,toward,maximum;
   Storage<Index> queue;
-  Index tail=0;
+  Storage<Index> tail;
 
   Workspace(Grid g,double marker,const fs::path &dir={},bool create=true,int tile=1024):
     grid(g),nodata(marker),tiles(g,tile),
@@ -96,7 +96,7 @@ class Workspace {
     state(dir/"state",g.size,create),edges(dir/"edges",g.size,create),
     labels(dir/"labels",g.size,create),
     away(dir/"away",g.size,create),toward(dir/"toward",g.size,create),
-    maximum(dir/"maximum",g.size,create),queue(dir/"queue",g.size,create){}
+    maximum(dir/"maximum",g.size,create),queue(dir/"queue",g.size,create),tail(dir/"tail",1,create){}
 
   void classify(Index p){
     const double z=elevations[p];
@@ -199,30 +199,52 @@ class Workspace {
     reconcile();
   }
 
+  void enqueue(Index p){
+    // Each cell is claimed once before enqueueing, bounding this FIFO at N.
+    const Index slot=__atomic_fetch_add(&tail[0],Index(1),__ATOMIC_SEQ_CST);
+    queue[slot]=p;
+  }
+
   void distances(Storage<Distance> &dist,uint8_t seed_flag){
-    tail=0;
-    for(Index p=0;p<grid.size;++p){
-      if(labels[p] && (edges[p]&seed_flag)){
-        dist[p]=1;
-        queue[tail++]=p;
-      }
-    }
-    for(Index head=0;head<tail;++head){
-      const Index p=queue[head];
-      grid.neighbours(p,[&](Index n){
-        if(state[n]==Flat && labels[n]==labels[p] && !dist[n]){
-          dist[n]=dist[p]+1;
-          queue[tail++]=n;
+    tail[0]=0;
+    forTiles([&](Tile tile){
+      cells(tile,[&](Index p){
+        if(labels[p] && (edges[p]&seed_flag)){
+          dist[p]=1;
+          enqueue(p);
         }
       });
+    });
+    // Level-synchronous global BFS. A tile boundary never terminates a wave.
+    Index begin=0,end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
+    while(begin<end){
+      #pragma omp parallel for schedule(static) if(end-begin>=4096)
+      for(Index head=begin;head<end;++head){
+        const Index p=queue[head];
+        grid.neighbours(p,[&](Index n){
+          if(state[n]==Flat && labels[n]==labels[p]){
+            Distance unseen=0;
+            if(__atomic_compare_exchange_n(&dist[n],&unseen,dist[p]+1,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST))
+              enqueue(n);
+          }
+        });
+      }
+      begin=end;
+      end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
     }
   }
 
   void gradients(){
     distances(away,High);
     distances(toward,Low);
-    for(Index p=0;p<grid.size;++p)
-      if(labels[p]) maximum[labels[p]-1]=std::max(maximum[labels[p]-1],away[p]);
+    forTiles([&](Tile tile){
+      cells(tile,[&](Index p){
+        if(!labels[p]) return;
+        auto *value=&maximum[labels[p]-1];
+        Distance old=__atomic_load_n(value,__ATOMIC_SEQ_CST);
+        while(old<away[p] && !__atomic_compare_exchange_n(value,&old,away[p],false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)){}
+      });
+    });
   }
 
   Distance rank(Index p) const {
