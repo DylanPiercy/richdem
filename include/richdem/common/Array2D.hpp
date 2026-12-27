@@ -103,12 +103,12 @@ class Array2D {
   std::string projection;           ///< Projection of the raster
   std::map<std::string, std::string> metadata; ///< Raster's metadata in key-value pairs
 
-  //Using uint32_t for i-addressing allows for rasters of ~65535^2. These
-  //dimensions fit easily within an int32_t xy-address.
+  //Coordinates fit in signed 32 bits, but a whole raster may have more
+  //than 2^32 cells. Use 64-bit linear indices and promote before multiplying.
   typedef int32_t  xy_t;            ///< xy-addressing data type
-  typedef uint32_t i_t;             ///< i-addressing data type
+  typedef uint64_t i_t;             ///< i-addressing data type
 
-  static const i_t NO_I = std::numeric_limits<i_t>::max(); //TODO: What is this?
+  static constexpr i_t NO_I = std::numeric_limits<i_t>::max(); //TODO: What is this?
 
  private:
   template<typename> friend class Array2D;
@@ -121,6 +121,16 @@ class Array2D {
 
   T no_data = -1;                    ///< NoData value of the raster
   mutable i_t num_data_cells = NO_I; ///< Number of cells which are not NoData
+
+  //Keep existing cache/archive files compatible. A large or unknown cached
+  //count is stored as the original 32-bit sentinel and recomputed when needed.
+  static constexpr uint32_t CACHE_NO_I = std::numeric_limits<uint32_t>::max();
+  uint32_t cachedDataCells() const {
+    return num_data_cells < CACHE_NO_I ? static_cast<uint32_t>(num_data_cells) : CACHE_NO_I;
+  }
+  void restoreDataCells(uint32_t count) {
+    num_data_cells = count == CACHE_NO_I ? NO_I : count;
+  }
 
   xy_t view_width  = 0;              ///< Height of raster in cells
   xy_t view_height = 0;              ///< Width of raster in cells
@@ -151,7 +161,10 @@ class Array2D {
       ar & _nshift;
       ar & _data;
       ar & no_data;
-      ar & num_data_cells;
+      uint32_t cached_count = cachedDataCells();
+      ar & cached_count;
+      if constexpr (Archive::is_loading::value)
+        restoreDataCells(cached_count);
       ar & view_width;
       ar & view_height;
       ar & view_xoff;
@@ -261,7 +274,8 @@ class Array2D {
     out.write(reinterpret_cast<const char*>(&view_width),     sizeof(xy_t));
     out.write(reinterpret_cast<const char*>(&view_xoff),      sizeof(xy_t));
     out.write(reinterpret_cast<const char*>(&view_yoff),      sizeof(xy_t));
-    out.write(reinterpret_cast<const char*>(&num_data_cells), sizeof(i_t));
+    const uint32_t cached_count = cachedDataCells();
+    out.write(reinterpret_cast<const char*>(&cached_count), sizeof(cached_count));
     out.write(reinterpret_cast<const char*>(&no_data),        sizeof(T  ));
 
     out.write(reinterpret_cast<const char*>(geotransform.data()), 6*sizeof(double));
@@ -296,7 +310,9 @@ class Array2D {
     in.read(reinterpret_cast<char*>(&view_width),     sizeof(xy_t));
     in.read(reinterpret_cast<char*>(&view_xoff),      sizeof(xy_t));
     in.read(reinterpret_cast<char*>(&view_yoff),      sizeof(xy_t));
-    in.read(reinterpret_cast<char*>(&num_data_cells), sizeof(i_t));
+    uint32_t cached_count;
+    in.read(reinterpret_cast<char*>(&cached_count), sizeof(cached_count));
+    restoreDataCells(cached_count);
     in.read(reinterpret_cast<char*>(&no_data),        sizeof(T  ));
     geotransform.resize(6);
     in.read(reinterpret_cast<char*>(geotransform.data()), 6*sizeof(double));
@@ -529,7 +545,7 @@ class Array2D {
   const T* data() const { return _data.data(); }
 
   ///@brief Number of cells in the DEM
-  i_t size() const { return view_width*view_height; }
+  i_t size() const { return static_cast<i_t>(view_width)*view_height; }
 
   ///Width of the raster
   xy_t width() const { return view_width; }
@@ -554,7 +570,7 @@ class Array2D {
   ///Finds the minimum value of the raster, ignoring NoData cells
   T min() const {
     T minval = std::numeric_limits<T>::max();
-    for(unsigned int i=0;i<size();i++){
+    for(i_t i=0;i<size();i++){
       if(_data[i]==no_data)
         continue;
       minval = std::min(minval,_data[i]);
@@ -565,7 +581,7 @@ class Array2D {
   ///Finds the maximum value of the raster, ignoring NoData cells
   T max() const {
     T maxval = std::numeric_limits<T>::lowest();
-    for(unsigned int i=0;i<size();i++){
+    for(i_t i=0;i<size();i++){
       if(_data[i]==no_data)
         continue;
       maxval = std::max(maxval,_data[i]);
@@ -581,7 +597,7 @@ class Array2D {
     @param[in] newval   Value to replace 'oldval' with
   */
   void replace(const T oldval, const T newval){
-    for(unsigned int i=0;i<size();i++)
+    for(i_t i=0;i<size();i++)
       if(_data[i]==oldval)
         _data[i] = newval;
   }
@@ -597,7 +613,7 @@ class Array2D {
   */
   i_t countval(const T val) const {
     i_t count=0;
-    for(unsigned int i=0;i<size();i++)
+    for(i_t i=0;i<size();i++)
       if(_data[i]==val)
         count++;
     return count;
@@ -616,9 +632,8 @@ class Array2D {
     @param[out] y   Y-coordinate of i
   */
   std::pair<xy_t, xy_t> iToxy(const i_t i) const {
-    assert(0<=i);
-    assert(i<view_width * view_height);
-    return {i%view_width, i/view_width};
+    assert(i<size());
+    return {static_cast<xy_t>(i%view_width), static_cast<xy_t>(i/view_width)};
   }
 
   /**
@@ -645,11 +660,12 @@ class Array2D {
     @return i-coordinate of the neighbour. Usually referred to as 'ni'
   */
   i_t nToI(i_t i, xy_t dx, xy_t dy) const {
-    int32_t x=i%view_width+dx;
-    int32_t y=i/view_width+dy;
+    const auto [cx, cy] = iToxy(i);
+    const int64_t x = static_cast<int64_t>(cx)+dx;
+    const int64_t y = static_cast<int64_t>(cy)+dy;
     if(x<0 || y<0 || x>=view_width || y>=view_height)
       return NO_I;
-    return xyToI(x,y);
+    return xyToI(static_cast<xy_t>(x),static_cast<xy_t>(y));
   }
 
   /**
@@ -663,11 +679,7 @@ class Array2D {
   */
   i_t getN(i_t i, uint8_t n) const {
     assert(0<=n && n<=8);
-    xy_t x = i%view_width+(xy_t)d8x[n];
-    xy_t y = i/view_width+(xy_t)d8y[n];
-    if(x<0 || y<0 || x>=view_width || y>=view_height)
-      return NO_I;
-    return xyToI(x,y);
+    return nToI(i,d8x[n],d8y[n]);
   }
 
   /**
@@ -778,7 +790,7 @@ class Array2D {
   */
   void transpose(){
     RDLOG_WARN<<"transpose() is an experimental feature.";
-    std::vector<T> new_data(view_width*view_height);
+    std::vector<T> new_data(size());
     for(xy_t y=0;y<view_height;y++)
     for(xy_t x=0;x<view_width;x++)
       std::swap(_data[(i_t)x*(i_t)view_height+(i_t)y], _data[xyToI(x,y)]);
@@ -949,7 +961,7 @@ class Array2D {
 
     for(xy_t y=0;y<old_height;y++)
     for(xy_t x=0;x<old_width;x++)
-      _data[y*new_width+x] = old_data[y*old_width+x];
+      _data[static_cast<i_t>(y)*new_width+x] = old_data[static_cast<i_t>(y)*old_width+x];
   }
 
   /**
@@ -957,7 +969,7 @@ class Array2D {
   */
   void countDataCells() const {
     num_data_cells = 0;
-    for(unsigned int i=0;i<size();i++)
+    for(i_t i=0;i<size();i++)
       if(_data[i]!=no_data)
         num_data_cells++;
   }

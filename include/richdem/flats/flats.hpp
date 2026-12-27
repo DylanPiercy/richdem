@@ -21,7 +21,7 @@ template<class T>
 void ResolveFlatsEpsilon(
   Array2D<T> &elevations
 ){
-  Array2D<int32_t> flat_mask, labels;
+  Array2D<int64_t> flat_mask, labels;
   GetFlatMask(elevations, flat_mask, labels);
   ResolveFlatsEpsilon_Barnes2014(flat_mask, labels, elevations);
 }
