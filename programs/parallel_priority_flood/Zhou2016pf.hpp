@@ -157,16 +157,19 @@ void Zhou2015Labels(
 
   GridCellZ_pq<elev_t> priorityQueue;
 
-  for(int32_t x=0;x<dem.width();x++){
-    const int height = dem.height()-1;
-    priorityQueue.emplace(x,0,     dem(x,0     ));
-    priorityQueue.emplace(x,height,dem(x,height));
-  }
+  // Treat all NoData cells and tile edges as open drainage boundaries.
+  for(int32_t y=0;y<dem.height();y++){
+    for(int32_t x=0;x<dem.width();x++){
+      const bool nodata = dem.isNoData(x,y);
 
-  for(int32_t y=1;y<dem.height()-1;y++){
-    const int width = dem.width()-1;
-    priorityQueue.emplace(0,    y,dem(0,    y));
-    priorityQueue.emplace(width,y,dem(width,y));
+      // Assign the exterior label to prevent NoData elevations from being raised.
+      if(nodata)
+        labels(x,y) = 1;
+
+      // Seed the priority queue with drainage boundaries, including internal NoData cells.
+      if(nodata || x==0 || y==0 || x==dem.width()-1 || y==dem.height()-1)
+        priorityQueue.emplace(x,y,dem(x,y));
+    }
   }
 
   while (!priorityQueue.empty()){
