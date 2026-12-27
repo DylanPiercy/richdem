@@ -666,3 +666,33 @@ TEST_CASE("Flat rank stepping matches repeated nextafter"){
     }
   }
 }
+
+TEST_CASE("Cross-tile flats are independent of tile size and preserve NoData"){
+  Array2D<double> reference(41,27,30);
+  reference.setNoData(-9999);
+  for(int y=1;y<26;++y)
+  for(int x=1;x<40;++x) reference(x,y)=0;
+  reference(0,13)=-1;
+  reference(18,15)=-9999;
+  reference(19,15)=-9999;
+  reference(9,6)=15;
+  auto expected=reference;
+  Array2D<int64_t> mask,labels;
+  GetFlatMask(expected,mask,labels);
+  ResolveFlatsEpsilon_Barnes2014(mask,labels,expected,1e-12);
+
+  for(int size:{1,2,3,7,16,128}){
+    scalable::Workspace<> work({41,27},-9999,{},true,size);
+    for(uint64_t i=0;i<reference.size();++i) work.elevations[i]=reference(i);
+    work.run();
+    for(uint64_t i=0;i<reference.size();++i) REQUIRE(work.resolved(i,1e-12)==expected(i));
+    for(uint64_t i=0;i<reference.size();++i){
+      if(work.elevations[i]==-9999 || work.grid.edge(i)) continue;
+      bool drains=false;
+      work.grid.neighbours(i,[&](uint64_t n){
+        drains=drains || work.elevations[n]==-9999 || work.resolved(n,1e-12)<work.resolved(i,1e-12);
+      });
+      REQUIRE(drains);
+    }
+  }
+}
