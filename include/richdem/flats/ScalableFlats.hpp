@@ -53,11 +53,36 @@ class MemoryArray {
   T *data(){return data_.data();}
 };
 
+struct Tile {
+  int x,y,width,height;
+};
+
+class TileGrid {
+  Grid grid_;
+  int tile_;
+  Index columns_,rows_;
+ public:
+  TileGrid(Grid grid,int tile):grid_(grid),tile_(tile),
+    columns_(tile>0?(static_cast<Index>(grid.width)+tile-1)/tile:0),
+    rows_(tile>0?(static_cast<Index>(grid.height)+tile-1)/tile:0){
+    if(tile<=0) throw std::invalid_argument("Tile size must be positive.");
+  }
+  Index size() const{return columns_*rows_;}
+  Tile operator[](Index i) const{
+    const int x=static_cast<int>(i%columns_*tile_),y=static_cast<int>(i/columns_*tile_);
+    return {x,y,std::min(tile_,grid_.width-x),std::min(tile_,grid_.height-y)};
+  }
+  Index owner(Index p) const{
+    return (p/grid_.width/tile_)*columns_+(p%grid_.width/tile_);
+  }
+};
+
 template<template<class> class Storage=MemoryArray>
 class Workspace {
  public:
   const Grid grid;
   const double nodata;
+  const TileGrid tiles;
   Storage<double> elevations;
   Storage<uint8_t> state, edges;
   Storage<Index> labels;
@@ -65,8 +90,8 @@ class Workspace {
   Storage<Index> queue;
   Index tail=0;
 
-  Workspace(Grid g,double marker,const fs::path &dir={},bool create=true):
-    grid(g),nodata(marker),
+  Workspace(Grid g,double marker,const fs::path &dir={},bool create=true,int tile=1024):
+    grid(g),nodata(marker),tiles(g,tile),
     elevations(dir/"elevations",g.size,create),
     state(dir/"state",g.size,create),edges(dir/"edges",g.size,create),
     labels(dir/"labels",g.size,create),
@@ -91,9 +116,23 @@ class Workspace {
     edges[p]=flag;
   }
 
+  template<class Function>
+  void forTiles(Function f) const{
+    #pragma omp parallel for schedule(dynamic)
+    for(Index i=0;i<tiles.size();++i) f(tiles[i]);
+  }
+
+  template<class Function>
+  void cells(const Tile &tile,Function f) const{
+    for(int y=tile.y;y<tile.y+tile.height;++y)
+    for(int x=tile.x;x<tile.x+tile.width;++x) f(static_cast<Index>(y)*grid.width+x);
+  }
+
   void detect(){
-    for(Index p=0;p<grid.size;++p) classify(p);
-    for(Index p=0;p<grid.size;++p) findEdges(p);
+    // Neighbours are always read in global coordinates, even at a tile edge.
+    // Classify every tile before reading its neighbours' classification.
+    forTiles([&](Tile tile){cells(tile,[&](Index p){classify(p);});});
+    forTiles([&](Tile tile){cells(tile,[&](Index p){findEdges(p);});});
   }
 
   // Label equal-elevation components globally, including the non-flat cells

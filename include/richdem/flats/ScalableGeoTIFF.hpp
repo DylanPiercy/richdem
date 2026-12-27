@@ -100,14 +100,14 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
   fs::rename(temporary,output);
 }
 
-inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment){
+inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::path &scratch,double increment,int tile=1024){
   auto source=OpenDEM(input);
   const Grid grid=Geometry(*source);
   // Arrays consume 50 bytes per cell; reserve extra space for output and metadata.
   RequireDisk(scratch,CheckedBytes(grid.size,60,128ULL*1024*1024));
   RequireDisk(fs::absolute(output).parent_path(),CheckedBytes(grid.size,8,64ULL*1024*1024));
   TemporaryFolder directory(scratch);
-  Workspace<DiskArray> work(grid,NoData(*source),directory.path());
+  Workspace<DiskArray> work(grid,NoData(*source),directory.path(),true,tile);
   std::cout<<"Reading disk-backed DEM..."<<std::endl;
   ReadElevations(*source,work);
   work.run();
