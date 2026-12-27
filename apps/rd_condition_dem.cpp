@@ -12,6 +12,8 @@ using namespace richdem;
 using namespace richdem::scalable;
 
 #ifdef USEGDAL
+#include <vrtdataset.h>
+
 static void Run(std::vector<std::string> args,const fs::path &cwd){
   std::vector<char*> raw;
   for(auto &arg:args) raw.push_back(arg.data());
@@ -137,6 +139,25 @@ static void FilledTiles(GDALDataset &source,Grid padded,int width,int height,con
   }
 }
 
+// The combined mode references the filled tiles directly. The flat resolver
+// streams this VRT into its disk-backed elevation array without first writing
+// and rereading a second full-size GeoTIFF.
+static void MosaicVRT(GDALDataset &source,Grid padded,int width,int height,const fs::path &work,const fs::path &output){
+  auto *driver=GetGDALDriverManager()->GetDriverByName("VRT");
+  if(!driver) throw std::runtime_error("GDAL VRT driver unavailable.");
+  const Grid grid=Geometry(source);
+  DatasetPtr dest(driver->Create(output.c_str(),grid.width,grid.height,1,GDT_Float64,nullptr),GDALClose);
+  if(!dest) throw std::runtime_error("Could not create filled DEM VRT.");
+  CopyMetadata(source,*dest);
+  auto *band=dynamic_cast<VRTSourcedRasterBand*>(dest->GetRasterBand(1));
+  if(!band) throw std::runtime_error("Invalid VRT band.");
+  FilledTiles(source,padded,width,height,work,[&](const fs::path &name,GDALDataset &,int x,int y,int w,int h){
+    if(band->AddSimpleSource(name.c_str(),1,0,0,w,h,x,y,w,h)!=CE_None)
+      throw std::runtime_error("Could not attach a filled tile to VRT.");
+  });
+  CloseChecked(dest);
+}
+
 static void Mosaic(GDALDataset &source,Grid padded,int width,int height,const fs::path &work,
                    const fs::path &output,const std::string &compression){
   TemporaryFolder stage(fs::absolute(output).parent_path());
@@ -204,8 +225,10 @@ int main(int argc,char **argv){
     if(mode!="flats"){
       int width,height;
       FillToTiles(input,work.path(),tile,workers,*source,padded,width,height);
-      flat_input=mode=="both"?work.path()/"filled.tif":output;
-      Mosaic(*source,padded,width,height,work.path(),flat_input,mode=="both"?"none":compression);
+      if(mode=="both"){
+        flat_input=work.path()/"filled.vrt";
+        MosaicVRT(*source,padded,width,height,work.path(),flat_input);
+      } else Mosaic(*source,padded,width,height,work.path(),output,compression);
     }
     if(mode!="fill"){
       std::vector<std::string> args;
