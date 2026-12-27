@@ -62,7 +62,8 @@ class Workspace {
   Storage<uint8_t> state, edges;
   Storage<Index> labels;
   Storage<Distance> away,toward,maximum;
-  std::vector<Index> queue;
+  Storage<Index> queue;
+  Index tail=0;
 
   Workspace(Grid g,double marker,const fs::path &dir={},bool create=true):
     grid(g),nodata(marker),
@@ -70,7 +71,7 @@ class Workspace {
     state(dir/"state",g.size,create),edges(dir/"edges",g.size,create),
     labels(dir/"labels",g.size,create),
     away(dir/"away",g.size,create),toward(dir/"toward",g.size,create),
-    maximum(dir/"maximum",g.size,create){}
+    maximum(dir/"maximum",g.size,create),queue(dir/"queue",g.size,create){}
 
   void classify(Index p){
     const double z=elevations[p];
@@ -100,15 +101,15 @@ class Workspace {
   void label(){
     for(Index seed=0;seed<grid.size;++seed){
       if(!(edges[seed]&Low) || labels[seed]) continue;
-      queue.clear();
+      tail=0;
       labels[seed]=seed+1;
-      queue.push_back(seed);
-      for(Index head=0;head<queue.size();++head){
+      queue[tail++]=seed;
+      for(Index head=0;head<tail;++head){
         const Index p=queue[head];
         grid.neighbours(p,[&](Index n){
           if(!labels[n] && state[n]!=Missing && elevations[n]==elevations[seed]){
             labels[n]=seed+1;
-            queue.push_back(n);
+            queue[tail++]=n;
           }
         });
       }
@@ -116,19 +117,19 @@ class Workspace {
   }
 
   void distances(Storage<Distance> &dist,uint8_t seed_flag){
-    queue.clear();
+    tail=0;
     for(Index p=0;p<grid.size;++p){
       if(labels[p] && (edges[p]&seed_flag)){
         dist[p]=1;
-        queue.push_back(p);
+        queue[tail++]=p;
       }
     }
-    for(Index head=0;head<queue.size();++head){
+    for(Index head=0;head<tail;++head){
       const Index p=queue[head];
       grid.neighbours(p,[&](Index n){
         if(state[n]==Flat && labels[n]==labels[p] && !dist[n]){
           dist[n]=dist[p]+1;
-          queue.push_back(n);
+          queue[tail++]=n;
         }
       });
     }

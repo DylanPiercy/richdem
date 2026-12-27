@@ -1,5 +1,6 @@
 #include <richdem/common/Array2D.hpp>
 #include <richdem/common/ResourceChecks.hpp>
+#include <richdem/flats/ScalableGeoTIFF.hpp>
 #include <richdem/flats/flats.hpp>
 
 #include <cmath>
@@ -14,7 +15,7 @@ namespace fs = std::filesystem;
 
 static void PrintUsage(const char *program){
   std::cerr << "Resolve drainable flats in a depression-filled DEM.\n"
-            << program << " <Input> <Output> [--zero-increment <value>]\n"
+            << program << " <Input> <Output> [--zero-increment <value>] [--work-dir <directory>]\n"
             << "Writes a Float64 GeoTIFF without changing the input.\n"
             << "Optional zero increment replaces subnormal epsilon steps at 0.\n";
 }
@@ -25,7 +26,7 @@ int main(int argc, char **argv){
     return 0;
   }
 
-  if(argc!=3 && argc!=5){
+  if(argc<3 || argc%2==0){
     PrintUsage(argv[0]);
     return 1;
   }
@@ -36,15 +37,17 @@ int main(int argc, char **argv){
   #else
   try {
     double zero_increment = 0;
-    if(argc==5){
-      if(std::string(argv[3])!="--zero-increment")
-        throw std::runtime_error("Unknown option: "+std::string(argv[3]));
-
-      const std::string value = argv[4];
-      std::size_t parsed = 0;
-      zero_increment = std::stod(value,&parsed);
-      if(parsed!=value.size() || !std::isfinite(zero_increment) || zero_increment<=0)
-        throw std::runtime_error("Zero increment must be a finite positive number.");
+    fs::path scratch;
+    for(int i=3;i<argc;i+=2){
+      const std::string option=argv[i],value=argv[i+1];
+      if(option=="--work-dir"){
+        scratch=fs::absolute(value);
+      } else if(option=="--zero-increment"){
+        std::size_t parsed=0;
+        zero_increment=std::stod(value,&parsed);
+        if(parsed!=value.size() || !std::isfinite(zero_increment) || zero_increment<=0)
+          throw std::runtime_error("Zero increment must be a finite positive number.");
+      } else throw std::runtime_error("Unknown option: "+option);
     }
 
     const fs::path input = argv[1];
@@ -55,6 +58,10 @@ int main(int argc, char **argv){
 
     //RichDEM uses the raster's numeric NoData marker, not a separate mask.
     GDALAllRegister();
+    if(!scratch.empty()){
+      scalable::ResolveDisk(input,output,scratch,zero_increment);
+      return 0;
+    }
     {
       std::unique_ptr<GDALDataset,decltype(&GDALClose)> source(
         static_cast<GDALDataset*>(GDALOpen(input.string().c_str(),GA_ReadOnly)),
