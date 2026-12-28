@@ -7,6 +7,7 @@
 #include <gdal_priv.h>
 #include <cpl_string.h>
 
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 
@@ -51,9 +52,22 @@ inline DatasetPtr CreateDEM(const fs::path &path,Grid grid,GDALDataset &source,c
   return result;
 }
 
+inline int ParseIOBlockSize(const std::string &value){
+  size_t parsed=0;
+  const int size=std::stoi(value,&parsed);
+  if(parsed!=value.size() || size<16 || size>2048)
+    throw std::invalid_argument("Raster I/O block size must be between 16 and 2048.");
+  return size;
+}
+
+inline int RasterIOBlockSize(){
+  const char *value=std::getenv("RICHDEM_IO_BLOCK_SIZE");
+  return value?ParseIOBlockSize(value):512;
+}
+
 template<class Function>
 void RasterBlocks(Grid grid,Function function){
-  constexpr int tile=512;
+  const int tile=RasterIOBlockSize();
   for(int64_t y=0;y<grid.height;y+=tile)
   for(int64_t x=0;x<grid.width;x+=tile)
     function(static_cast<int>(x),static_cast<int>(y),
@@ -94,7 +108,7 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
     temporary=staging->path()/"result.tif";
     result=CreateDEM(temporary,work.grid,source,compression);
   }
-  const TileGrid blocks(work.grid,512);
+  const TileGrid blocks(work.grid,RasterIOBlockSize());
   // Each rank computes one independent block per batch. Only rank zero writes
   // the GeoTIFF, in raster order, keeping memory bounded and GDAL single-writer.
   for(Index base=0;base<blocks.size();base+=execution.ranks){

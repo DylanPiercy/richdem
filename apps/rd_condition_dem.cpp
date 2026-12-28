@@ -176,7 +176,7 @@ static void Mosaic(GDALDataset &source,Grid padded,int width,int height,const fs
 int main(int argc,char **argv){
   if(argc==2 && std::string(argv[1])=="--help"){
     std::cout<<"rd_condition_dem.exe INPUT OUTPUT --mode fill|flats|both --work-dir DIR "
-      "[--workers N] [--tile-size N] [--zero-increment VALUE] [--compression NAME]\n";
+      "[--workers N] [--tile-size N] [--io-block-size N] [--zero-increment VALUE] [--compression NAME]\n";
     return 0;
   }
 #ifndef USEGDAL
@@ -190,11 +190,12 @@ int main(int argc,char **argv){
       throw std::runtime_error("Input and output must differ.");
     std::string mode="both",increment="1e-12",compression="none";
     fs::path scratch=output.parent_path();
-    int workers=1,tile=1024;
+    int workers=1,tile=1024,io_block=RasterIOBlockSize();
     for(int i=3;i<argc;i+=2){
       const std::string key=argv[i],value=argv[i+1];
       if(key=="--mode") mode=value;
       else if(key=="--work-dir") scratch=fs::absolute(value);
+      else if(key=="--io-block-size") io_block=ParseIOBlockSize(value);
       else if(key=="--zero-increment"){
         size_t parsed=0;
         const double z=std::stod(value,&parsed);
@@ -221,6 +222,8 @@ int main(int argc,char **argv){
     RequireDisk(output.parent_path(),CheckedBytes(original.size,8,64ULL*1024*1024));
     TemporaryFolder work(scratch);
     setenv("OMP_NUM_THREADS","1",1);
+    if(setenv("RICHDEM_IO_BLOCK_SIZE",std::to_string(io_block).c_str(),1)!=0)
+      throw std::runtime_error("Could not configure raster I/O block size.");
     fs::path flat_input=input;
     if(mode!="flats"){
       int width,height;
