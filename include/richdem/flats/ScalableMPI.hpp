@@ -10,6 +10,14 @@ namespace scalable {
 
 inline void MPIBarrier(){MPI_Barrier(MPI_COMM_WORLD);}
 
+// Only the coordinator writes GDAL output; workers send bounded blocks.
+inline void MPISendBlock(const double *data,int count){
+  MPI_Send(data,count,MPI_DOUBLE,0,71,MPI_COMM_WORLD);
+}
+inline void MPIReceiveBlock(double *data,int count,int rank){
+  MPI_Recv(data,count,MPI_DOUBLE,rank,71,MPI_COMM_WORLD,MPI_STATUS_IGNORE);
+}
+
 inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::path &output,
                       const fs::path &scratch,double increment,int tile,bool validate,const std::string &compression){
   int provided=0;
@@ -20,6 +28,8 @@ inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::pat
     MPI_Comm_rank(MPI_COMM_WORLD,&execution.rank);
     MPI_Comm_size(MPI_COMM_WORLD,&execution.ranks);
     execution.barrier=MPIBarrier;
+    execution.send_block=MPISendBlock;
+    execution.receive_block=MPIReceiveBlock;
 
     // POSIX mappings and lock-free atomics share one coherent addressable
     // filesystem cache on a single host. Do not pretend to support cluster nodes.
@@ -44,7 +54,10 @@ inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::pat
     path.resize(length);
     MPI_Bcast(path.data(),length,MPI_CHAR,0,MPI_COMM_WORLD);
     ResolveShared(input,output,path,increment,tile,execution,validate,compression);
+    Progress cleanup("Cleaning flat resolver scratch",execution.leader());
     directory.reset();
+    execution.sync();
+    cleanup.finish();
     MPI_Finalize();
     return 0;
   } catch(const std::exception &error){

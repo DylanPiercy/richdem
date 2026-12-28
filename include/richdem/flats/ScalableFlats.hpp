@@ -1,6 +1,7 @@
 #pragma once
 
 #include <richdem/common/ResourceChecks.hpp>
+#include <richdem/common/ConditioningLog.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +89,8 @@ class TileGrid {
 struct Execution {
   int rank=0, ranks=1;
   void (*barrier)()=nullptr;
+  void (*send_block)(const double*,int)=nullptr;
+  void (*receive_block)(double*,int,int)=nullptr;
   bool leader() const{return rank==0;}
   void sync() const{
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -105,34 +108,37 @@ struct Execution {
 class Progress {
   using Clock=std::chrono::steady_clock;
   const bool enabled_;
-  const std::string name_;
+  const std::string name_,component_;
   const Clock::time_point start_=Clock::now();
   Clock::time_point last_=start_;
+  Index done_=0,total_=0;
+  std::string unit_;
+  bool dynamic_=false;
 
-  void log(const std::string &message,Clock::time_point now) const{
-    std::ostringstream line;
-    line<<"[Flat Resolver] "<<name_<<": "<<message<<" ("
-        <<std::fixed<<std::setprecision(1)
-        <<std::chrono::duration<double>(now-start_).count()<<" s)";
-    std::cout<<line.str()<<std::endl;
+  void log(const std::string &event,const std::string &message,Clock::time_point now) const{
+    LogEvent(component_,name_,event,"info",message,
+             std::chrono::duration<double>(now-start_).count(),done_,total_,unit_,dynamic_);
   }
  public:
-  Progress(const std::string &name,bool enabled):enabled_(enabled),name_(name){
-    if(enabled_) log("started",start_);
+  Progress(const std::string &name,bool enabled,const std::string &component="flat_resolver"):
+    enabled_(enabled),name_(name),component_(component){
+    if(enabled_) log("start","started",start_);
   }
   void update(Index done,Index total,const char *unit,bool dynamic=false){
     if(!enabled_) return;
+    const bool first=unit_.empty();
+    done_=done;total_=total;unit_=unit;dynamic_=dynamic;
     const auto now=Clock::now();
-    if(now-last_<std::chrono::seconds(10)) return;
+    if(!first && now-last_<std::chrono::seconds(10)) return;
     last_=now;
     std::ostringstream status;
     status<<done<<" / "<<total<<" "<<unit;
     if(!dynamic && total) status<<" ("<<std::fixed<<std::setprecision(1)
                                 <<100.0*done/total<<"%)";
-    log(status.str(),now);
+    log("progress",status.str(),now);
   }
   void finish() const{
-    if(enabled_) log("completed",Clock::now());
+    if(enabled_) log("complete","completed",Clock::now());
   }
 };
 
@@ -239,7 +245,8 @@ class Workspace {
   void reconcile(){
     // Merge the right and bottom seams, including diagonal neighbours.
     // Only the coordinator modifies the union forest in this phase.
-    Progress seams("Reconciling tile seams",true);
+    Progress seams("Reconciling tile seams",execution.leader());
+    if(execution.leader()){
     for(Index i=0;i<tiles.size();++i){
       const auto tile=tiles[i];
       auto seam=[&](Index p){
@@ -259,19 +266,42 @@ class Workspace {
           seam(static_cast<Index>(y)*grid.width+tile.x);
       seams.update(i+1,tiles.size(),"tiles");
     }
+    }
+    execution.sync();
     seams.finish();
     // Flatten labels once the global union forest is complete. Retain only
     // components with a true low-edge seed, not fictitious tile edge outlets.
+    // The union forest is now complete and only its pointers are shortened.
+    // A pointer observed before or after shortening reaches the same root.
+    // All concurrent reads and writes of labels use atomic operations here.
     auto scan=[&](const std::string &name,auto operation){
-      Progress progress(name,true);
-      for(Index p=0;p<grid.size;++p){
-        operation(p);
-        if((p&((Index(1)<<20)-1))==0) progress.update(p+1,grid.size,"cells");
+      Progress progress(name,execution.leader());
+      const auto [begin,end]=execution.range(0,grid.size);
+      constexpr Index chunk=Index(1)<<20;
+      for(Index base=begin;base<end;){
+        const Index stop=base+std::min(chunk,end-base);
+        #pragma omp parallel for schedule(static)
+        for(Index p=base;p<stop;++p) operation(p);
+        base=stop;
+        progress.update(base-begin,end-begin,"coordinator cells");
       }
+      execution.sync();
       progress.finish();
     };
-    scan("Flattening global component labels",[&](Index p){if(labels[p]) labels[p]=root(labels[p]);});
-    scan("Identifying drainable components",[&](Index p){if(labels[p] && (edges[p]&Low)) maximum[labels[p]-1]=1;});
+    scan("Flattening global component labels",[&](Index p){
+      Index label=__atomic_load_n(&labels[p],__ATOMIC_RELAXED);
+      if(!label) return;
+      for(;;){
+        const Index parent=__atomic_load_n(&labels[label-1],__ATOMIC_RELAXED);
+        if(parent==label) break;
+        label=parent;
+      }
+      __atomic_store_n(&labels[p],label,__ATOMIC_RELAXED);
+    });
+    scan("Identifying drainable components",[&](Index p){
+      if(labels[p] && (edges[p]&Low))
+        __atomic_store_n(&maximum[labels[p]-1],Distance(1),__ATOMIC_RELAXED);
+    });
     scan("Removing undrainable labels",[&](Index p){if(labels[p] && !maximum[labels[p]-1]) labels[p]=0;});
     scan("Resetting component maxima",[&](Index p){maximum[p]=0;});
   }
@@ -279,7 +309,7 @@ class Workspace {
   void label(){
     localComponents();
     Progress progress("Global component reconciliation",execution.leader());
-    if(execution.leader()) reconcile();
+    reconcile();
     execution.sync();
     progress.finish();
   }

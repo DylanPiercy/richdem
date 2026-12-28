@@ -1,6 +1,7 @@
 """Run standalone GeoTIFF and optional MPI consistency tests (requires rasterio/numpy)."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -41,13 +42,13 @@ def main():
         with rasterio.open(expected_path) as ds:
             expected = ds.read(1)
 
-        def check(command, filename, tile):
+        def check(command, filename, tile, io_block):
             output = work / filename
             result = subprocess.run(
                 [*command, str(exe), str(source), str(output), *options,
-                 "--work-dir", str(work), "--tile-size", str(tile),
+                 "--work-dir", str(work), "--tile-size", str(tile), "--validate", "1",
                  *(["--mpi", "1"] if command else [])],
-                env=env, check=True, timeout=120, stdout=subprocess.PIPE, text=True,
+                env=env | {"RICHDEM_IO_BLOCK_SIZE": str(io_block)}, check=True, timeout=120, stdout=subprocess.PIPE, text=True,
             )
             print(result.stdout, end="")
             # Each phase must report its completion exactly once, including MPI runs.
@@ -67,11 +68,33 @@ def main():
                 assert ds.crs.to_epsg() == 4326
 
         for tile in (3, 7, 32, 128):
-            check([], f"serial-{tile}.tif", tile)
+            check([], f"serial-{tile}.tif", tile, 16 if tile < 32 else 64)
         if args.mpi:
             for ranks in (2, 4):
                 for tile in (7, 32):
-                    check(["mpirun", "--oversubscribe", "-n", str(ranks)], f"mpi-{ranks}-{tile}.tif", tile)
+                    check(["mpirun", "--oversubscribe", "-n", str(ranks)], f"mpi-{ranks}-{tile}.tif", tile, 16)
+        # Exercise the public coordinator and structured progress with more
+        # output blocks than workers (including incomplete edge blocks).
+        conditioner = exe.with_name("rd_condition_dem.exe")
+        output = work / "conditioned.tif"
+        result = subprocess.run(
+            [str(conditioner), str(source), str(output), "--mode", "flats",
+             "--work-dir", str(work), "--workers", "4" if args.mpi else "1",
+             "--tile-size", "7", "--io-block-size", "16", "--log-format", "jsonl",
+             "--log-level", "debug", *options],
+            env=env, check=True, timeout=120, stdout=subprocess.PIPE, text=True,
+        )
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        assert all(event["schema"] == "richdem.conditioning.v1" for event in events)
+        final = [
+            event for event in events
+            if event["stage"] == "Writing and validating resolved DEM" and event["event"] == "complete"
+        ]
+        assert len(final) == 1
+        assert final[0]["completed"] == final[0]["total"] == values.size
+        with rasterio.open(output) as ds:
+            np.testing.assert_array_equal(ds.read(1), expected)
+
         assert not list(work.glob("richdem-*"))
     print("GeoTIFF flat resolution and tile/rank consistency passed.")
 
