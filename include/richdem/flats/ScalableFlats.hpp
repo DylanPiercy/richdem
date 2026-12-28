@@ -4,11 +4,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace richdem {
@@ -96,6 +101,41 @@ struct Execution {
   }
 };
 
+// Only the coordinator reports. Counters are throttled to avoid per-cell logging.
+class Progress {
+  using Clock=std::chrono::steady_clock;
+  const bool enabled_;
+  const std::string name_;
+  const Clock::time_point start_=Clock::now();
+  Clock::time_point last_=start_;
+
+  void log(const std::string &message,Clock::time_point now) const{
+    std::ostringstream line;
+    line<<"[Flat Resolver] "<<name_<<": "<<message<<" ("
+        <<std::fixed<<std::setprecision(1)
+        <<std::chrono::duration<double>(now-start_).count()<<" s)";
+    std::cout<<line.str()<<std::endl;
+  }
+ public:
+  Progress(const std::string &name,bool enabled):enabled_(enabled),name_(name){
+    if(enabled_) log("started",start_);
+  }
+  void update(Index done,Index total,const char *unit,bool dynamic=false){
+    if(!enabled_) return;
+    const auto now=Clock::now();
+    if(now-last_<std::chrono::seconds(10)) return;
+    last_=now;
+    std::ostringstream status;
+    status<<done<<" / "<<total<<" "<<unit;
+    if(!dynamic && total) status<<" ("<<std::fixed<<std::setprecision(1)
+                                <<100.0*done/total<<"%)";
+    log(status.str(),now);
+  }
+  void finish() const{
+    if(enabled_) log("completed",Clock::now());
+  }
+};
+
 template<template<class> class Storage=MemoryArray>
 class Workspace {
  public:
@@ -137,11 +177,23 @@ class Workspace {
   }
 
   template<class Function>
-  void forTiles(Function f) const{
+  void forTiles(Function f,const std::string &stage) const{
     const auto [begin,end]=execution.range(0,tiles.size());
+    Progress progress(stage,execution.leader());
+    Index completed=0;
     #pragma omp parallel for schedule(dynamic)
-    for(Index i=begin;i<end;++i) f(tiles[i]);
+    for(Index i=begin;i<end;++i){
+      f(tiles[i]);
+      if(execution.leader()){
+        // Report only rank 0's assigned tiles, not an invented global percentage.
+        #pragma omp critical(richdem_flat_progress)
+        {
+          progress.update(++completed,end-begin,"coordinator tiles");
+        }
+      }
+    }
     execution.sync();
+    progress.finish();
   }
 
   template<class Function>
@@ -153,8 +205,8 @@ class Workspace {
   void detect(){
     // Neighbours are always read in global coordinates, even at a tile edge.
     // Classify every tile before reading its neighbours' classification.
-    forTiles([&](Tile tile){cells(tile,[&](Index p){classify(p);});});
-    forTiles([&](Tile tile){cells(tile,[&](Index p){findEdges(p);});});
+    forTiles([&](Tile tile){cells(tile,[&](Index p){classify(p);});},"Classifying terrain");
+    forTiles([&](Tile tile){cells(tile,[&](Index p){findEdges(p);});},"Detecting flat edges");
   }
 
   // A disjoint-set forest stored in the label raster. All roots are
@@ -181,12 +233,13 @@ class Workspace {
           if(n<p && tiles.owner(p)==tiles.owner(n)) merge(p,n);
         });
       });
-    });
+    },"Labelling local components");
   }
 
   void reconcile(){
     // Merge the right and bottom seams, including diagonal neighbours.
     // Only the coordinator modifies the union forest in this phase.
+    Progress seams("Reconciling tile seams",true);
     for(Index i=0;i<tiles.size();++i){
       const auto tile=tiles[i];
       auto seam=[&](Index p){
@@ -204,22 +257,31 @@ class Workspace {
       if(tile.x>0)
         for(int y=tile.y;y<tile.y+tile.height;++y)
           seam(static_cast<Index>(y)*grid.width+tile.x);
+      seams.update(i+1,tiles.size(),"tiles");
     }
+    seams.finish();
     // Flatten labels once the global union forest is complete. Retain only
     // components with a true low-edge seed, not fictitious tile edge outlets.
-    for(Index p=0;p<grid.size;++p)
-      if(labels[p]) labels[p]=root(labels[p]);
-    for(Index p=0;p<grid.size;++p)
-      if(labels[p] && (edges[p]&Low)) maximum[labels[p]-1]=1;
-    for(Index p=0;p<grid.size;++p)
-      if(labels[p] && !maximum[labels[p]-1]) labels[p]=0;
-    for(Index p=0;p<grid.size;++p) maximum[p]=0;
+    auto scan=[&](const std::string &name,auto operation){
+      Progress progress(name,true);
+      for(Index p=0;p<grid.size;++p){
+        operation(p);
+        if((p&((Index(1)<<20)-1))==0) progress.update(p+1,grid.size,"cells");
+      }
+      progress.finish();
+    };
+    scan("Flattening global component labels",[&](Index p){if(labels[p]) labels[p]=root(labels[p]);});
+    scan("Identifying drainable components",[&](Index p){if(labels[p] && (edges[p]&Low)) maximum[labels[p]-1]=1;});
+    scan("Removing undrainable labels",[&](Index p){if(labels[p] && !maximum[labels[p]-1]) labels[p]=0;});
+    scan("Resetting component maxima",[&](Index p){maximum[p]=0;});
   }
 
   void label(){
     localComponents();
+    Progress progress("Global component reconciliation",execution.leader());
     if(execution.leader()) reconcile();
     execution.sync();
+    progress.finish();
   }
 
   void enqueue(Index p){
@@ -229,6 +291,7 @@ class Workspace {
   }
 
   void distances(Storage<Distance> &dist,uint8_t seed_flag){
+    const std::string stage=seed_flag==High?"Away from higher terrain":"Towards lower terrain";
     if(execution.leader()) tail[0]=0;
     execution.sync();
     forTiles([&](Tile tile){
@@ -238,7 +301,8 @@ class Workspace {
           enqueue(p);
         }
       });
-    });
+    },stage+" - finding seeds");
+    Progress progress(stage+" - propagating gradients",execution.leader());
     // Level-synchronous global BFS. A tile boundary never terminates a wave.
     Index begin=0,end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
     execution.sync();
@@ -259,7 +323,10 @@ class Workspace {
       begin=end;
       end=__atomic_load_n(&tail[0],__ATOMIC_SEQ_CST);
       execution.sync();
+      // Count processed versus discovered cells; the total can still grow.
+      progress.update(begin,end,"discovered cells processed",true);
     }
+    progress.finish();
   }
 
   void gradients(){
@@ -272,7 +339,7 @@ class Workspace {
         Distance old=__atomic_load_n(value,__ATOMIC_SEQ_CST);
         while(old<away[p] && !__atomic_compare_exchange_n(value,&old,away[p],false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)){}
       });
-    });
+    },"Calculating component maxima");
   }
 
   Distance rank(Index p) const {

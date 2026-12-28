@@ -63,6 +63,8 @@ void RasterBlocks(Grid grid,Function function){
 
 template<class Work>
 void ReadElevations(GDALDataset &source,Work &work){
+  Progress progress("Reading disk-backed DEM",true);
+  Index completed=0;
   RasterBlocks(work.grid,[&](int x,int y,int w,int h){
     std::vector<double> block(static_cast<size_t>(w)*h);
     if(source.GetRasterBand(1)->RasterIO(GF_Read,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
@@ -73,12 +75,17 @@ void ReadElevations(GDALDataset &source,Work &work){
       if(!std::isfinite(z)) throw std::runtime_error("Non-finite elevation.");
       work.elevations[static_cast<Index>(y+r)*work.grid.width+x+c]=z;
     }
+    completed+=static_cast<Index>(w)*h;
+    progress.update(completed,work.grid.size,"cells");
   });
+  progress.finish();
 }
 
 template<class Work>
 void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,double increment,bool validate=false,const std::string &compression="none"){
   // Publish the GeoTIFF only after all writes have succeeded.
+  Progress progress("Writing and validating resolved DEM",true);
+  Index completed=0;
   TemporaryFolder staging(fs::absolute(output).parent_path());
   const auto temporary=staging.path()/"result.tif";
   auto result=CreateDEM(temporary,work.grid,source,compression);
@@ -105,11 +112,14 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
     }
     if(result->GetRasterBand(1)->RasterIO(GF_Write,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
       throw std::runtime_error("Could not write resolved elevation block.");
+    completed+=static_cast<Index>(w)*h;
+    progress.update(completed,work.grid.size,"cells");
   });
   CPLErrorReset();
   result.reset();
   if(CPLGetLastErrorType()>=CE_Failure) throw std::runtime_error("Could not close resolved GeoTIFF.");
   fs::rename(temporary,output);
+  progress.finish();
 }
 
 inline void ResolveShared(const fs::path &input,const fs::path &output,const fs::path &directory,
@@ -118,17 +128,23 @@ inline void ResolveShared(const fs::path &input,const fs::path &output,const fs:
   const Grid grid=Geometry(*source);
   std::unique_ptr<Workspace<DiskArray>> work;
   if(execution.leader()){
+    std::cout<<"[Flat Resolver] Grid: "<<grid.width<<" x "<<grid.height
+             <<" ("<<grid.size<<" cells), "<<execution.ranks<<" ranks, scratch: "<<directory<<std::endl;
+    Progress allocation("Allocating disk-backed arrays",true);
     work=std::make_unique<Workspace<DiskArray>>(grid,NoData(*source),directory,true,tile,execution);
-    std::cout<<"Reading disk-backed DEM..."<<std::endl;
+    allocation.finish();
     ReadElevations(*source,*work);
   }
   execution.sync();
+  Progress mapping("Mapping shared arrays on workers",execution.leader());
   if(!execution.leader())
     work=std::make_unique<Workspace<DiskArray>>(grid,NoData(*source),directory,false,tile,execution);
   execution.sync();
+  mapping.finish();
+  Progress resolution("Resolving flats",execution.leader());
   work->run();
+  resolution.finish();
   if(execution.leader()){
-    std::cout<<"Saving resolved DEM..."<<std::endl;
     WriteResolved(*source,*work,output,increment,validate,compression);
   }
   work.reset();

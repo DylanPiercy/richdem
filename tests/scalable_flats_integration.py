@@ -43,12 +43,23 @@ def main():
 
         def check(command, filename, tile):
             output = work / filename
-            subprocess.run(
+            result = subprocess.run(
                 [*command, str(exe), str(source), str(output), *options,
                  "--work-dir", str(work), "--tile-size", str(tile),
                  *(["--mpi", "1"] if command else [])],
-                env=env, check=True, timeout=120,
+                env=env, check=True, timeout=120, stdout=subprocess.PIPE, text=True,
             )
+            print(result.stdout, end="")
+            # Each phase must report its completion exactly once, including MPI runs.
+            for phase in (
+                "Allocating disk-backed arrays", "Reading disk-backed DEM",
+                "Classifying terrain", "Detecting flat edges", "Labelling local components",
+                "Reconciling tile seams", "Global component reconciliation",
+                "Away from higher terrain - propagating gradients",
+                "Towards lower terrain - propagating gradients",
+                "Calculating component maxima", "Writing and validating resolved DEM",
+            ):
+                assert result.stdout.count(f"[Flat Resolver] {phase}: completed") == 1, result.stdout
             with rasterio.open(output) as ds:
                 np.testing.assert_array_equal(ds.read(1), expected)
                 assert ds.nodata == -9999
