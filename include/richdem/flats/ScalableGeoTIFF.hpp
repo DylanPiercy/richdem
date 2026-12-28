@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <sys/resource.h>
 
 namespace richdem {
 namespace scalable {
@@ -108,13 +109,17 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
     temporary=staging->path()/"result.tif";
     result=CreateDEM(temporary,work.grid,source,compression);
   }
+  using Clock=std::chrono::steady_clock;
+  double calculation_seconds=0,receive_seconds=0,write_seconds=0;
   const TileGrid blocks(work.grid,RasterIOBlockSize());
   // Each rank computes one independent block per batch. Only rank zero writes
   // the GeoTIFF, in raster order, keeping memory bounded and GDAL single-writer.
   for(Index base=0;base<blocks.size();base+=execution.ranks){
     const Index index=base+execution.rank;
     if(index<blocks.size()){
+      const auto calculation_start=Clock::now();
       auto block=CalculateResolvedBlock(work,blocks[index],increment,validate);
+      calculation_seconds+=std::chrono::duration<double>(Clock::now()-calculation_start).count();
       if(!execution.leader()){
         execution.send_block(block.data(),static_cast<int>(block.size()));
       } else {
@@ -122,23 +127,36 @@ void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,d
           const auto [x,y,w,h]=blocks[base+rank];
           if(rank){
             block.resize(static_cast<size_t>(w)*h);
+            const auto receive_start=Clock::now();
             execution.receive_block(block.data(),static_cast<int>(block.size()),rank);
+            receive_seconds+=std::chrono::duration<double>(Clock::now()-receive_start).count();
           }
+          const auto write_start=Clock::now();
           if(result->GetRasterBand(1)->RasterIO(GF_Write,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
             throw std::runtime_error("Could not write resolved elevation block.");
+          write_seconds+=std::chrono::duration<double>(Clock::now()-write_start).count();
           completed+=static_cast<Index>(w)*h;
           progress.update(completed,work.grid.size,"cells");
         }
       }
     }
   }
+  struct rusage usage{};
+  getrusage(RUSAGE_SELF,&usage);
+  LogEvent("flat_resolver","Output rank "+std::to_string(execution.rank),"metric","debug",
+           "Calculation and validation; peak RSS KiB: "+std::to_string(usage.ru_maxrss),calculation_seconds);
   // All blocks must pass worker validation before publishing.
   execution.sync();
   if(execution.leader()){
+    LogEvent("flat_resolver","Coordinator calculation and validation","metric","info","elapsed",calculation_seconds);
+    LogEvent("flat_resolver","Coordinator waiting for worker blocks","metric","info","elapsed",receive_seconds);
+    LogEvent("flat_resolver","GeoTIFF block writes (including GDAL compression)","metric","info","elapsed",write_seconds);
+    Progress close("Closing and publishing resolved GeoTIFF",true);
     CPLErrorReset();
     result.reset();
     if(CPLGetLastErrorType()>=CE_Failure) throw std::runtime_error("Could not close resolved GeoTIFF.");
     fs::rename(temporary,output);
+    close.finish();
   }
   progress.finish();
 }
@@ -166,8 +184,10 @@ inline void ResolveShared(const fs::path &input,const fs::path &output,const fs:
   work->run();
   resolution.finish();
   WriteResolved(*source,*work,output,increment,validate,compression);
+  Progress unmapping("Unmapping shared arrays",execution.leader());
   work.reset();
   execution.sync();
+  unmapping.finish();
 }
 
 inline void CheckDisk(const fs::path &input,const fs::path &output,const fs::path &scratch){
@@ -181,6 +201,9 @@ inline void ResolveDisk(const fs::path &input,const fs::path &output,const fs::p
   CheckDisk(input,output,scratch);
   TemporaryFolder directory(scratch);
   ResolveShared(input,output,directory.path(),increment,tile,{},validate,compression);
+  Progress cleanup("Cleaning flat resolver scratch",true);
+  fs::remove_all(directory.path());
+  cleanup.finish();
 }
 
 }

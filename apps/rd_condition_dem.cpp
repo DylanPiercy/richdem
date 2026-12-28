@@ -125,7 +125,10 @@ static void VerifyInput(GDALDataset &source){
   if(source.GetGeoTransform(transform)!=CE_None || transform[1]<=0 || transform[5]>=0 || transform[2]!=0 || transform[4]!=0)
     throw std::runtime_error("Parallel depression filling requires a north-up georeferenced DEM.");
   const double nodata=NoData(source);
-  RasterBlocks(Geometry(source),[&](int x,int y,int w,int h){
+  const Grid grid=Geometry(source);
+  Progress progress("Validating input DEM",true,"depression_filler");
+  Index completed=0;
+  RasterBlocks(grid,[&](int x,int y,int w,int h){
     auto values=Read(source,x,y,w,h);
     std::vector<uint8_t> mask(values.size());
     if(source.GetRasterBand(1)->GetMaskBand()->RasterIO(GF_Read,x,y,w,h,mask.data(),w,h,GDT_Byte,0,0)!=CE_None)
@@ -133,7 +136,10 @@ static void VerifyInput(GDALDataset &source){
     for(size_t i=0;i<values.size();++i)
       if(!std::isfinite(values[i]) || (values[i]==nodata)!=(mask[i]==0) || (mask[i] && values[i]<=nodata))
         throw std::runtime_error("Input has inconsistent NoData or elevations below the NoData marker.");
+    completed+=static_cast<Index>(w)*h;
+    progress.update(completed,grid.size,"cells");
   });
+  progress.finish();
 }
 
 static int TileSize(int length,int tile){
@@ -158,26 +164,34 @@ static fs::path FillToTiles(const fs::path &input,const fs::path &work,int tile,
   width=TileSize(padded.width,tile);
   height=TileSize(padded.height,tile);
   const auto pattern=work/"filled-%n.tif";
+  Progress progress("Parallel depression filling",true,"depression_filler");
   Run({"mpirun","--oversubscribe","-n",std::to_string(workers+1),
        Executable("../programs/parallel_priority_flood","parallel_pf.exe").string(),
        "one","@evict",fill_input.string(),pattern.string(),"-w",std::to_string(width),"-h",std::to_string(height)},work,
        ((static_cast<Index>(padded.width)+width-1)/width)*
        ((static_cast<Index>(padded.height)+height-1)/height));
+  progress.finish();
   return pattern;
 }
 
 template<class Function>
 static void FilledTiles(GDALDataset &source,Grid padded,int width,int height,const fs::path &work,Function consume){
   const Grid grid=Geometry(source);
+  const double nodata=NoData(source);
+  Progress progress("Validating filled tiles and assembling mosaic",true,"depression_filler");
+  using Clock=std::chrono::steady_clock;
+  double validation_seconds=0,mosaic_seconds=0;
+  Index completed=0;
   double origin[6];
   source.GetGeoTransform(origin);
   for(int64_t y=0;y<padded.height;y+=height)
   for(int64_t x=0;x<padded.width;x+=width){
+    const auto validation_start=Clock::now();
     const auto name=work/("filled-"+std::to_string(x/width)+"_"+std::to_string(y/height)+".tif");
     auto tile=OpenDEM(name);
     const int tw=std::min<int64_t>(width,padded.width-x),th=std::min<int64_t>(height,padded.height-y);
     double geo[6];
-    if(tile->GetRasterXSize()!=tw || tile->GetRasterYSize()!=th || NoData(*tile)!=NoData(source) ||
+    if(tile->GetRasterXSize()!=tw || tile->GetRasterYSize()!=th || NoData(*tile)!=nodata ||
        tile->GetGeoTransform(geo)!=CE_None)
       throw std::runtime_error("Invalid filled tile: "+name.string());
     for(int k=0;k<6;++k){
@@ -195,11 +209,19 @@ static void FilledTiles(GDALDataset &source,Grid padded,int width,int height,con
       auto a=Read(source,x+c,y+r,bw,bh);
       auto b=Read(*tile,c,r,bw,bh);
       for(size_t i=0;i<a.size();++i)
-        if(!std::isfinite(b[i]) || (a[i]==NoData(source))!=(b[i]==NoData(source)) || b[i]<a[i])
+        if(!std::isfinite(b[i]) || (a[i]==nodata)!=(b[i]==nodata) || b[i]<a[i])
           throw std::runtime_error("Depression filling changed NoData or lowered elevations.");
     });
+    validation_seconds+=std::chrono::duration<double>(Clock::now()-validation_start).count();
+    const auto mosaic_start=Clock::now();
     consume(name,*tile,static_cast<int>(x),static_cast<int>(y),w,h);
+    mosaic_seconds+=std::chrono::duration<double>(Clock::now()-mosaic_start).count();
+    completed+=static_cast<Index>(w)*h;
+    progress.update(completed,grid.size,"cells");
   }
+  LogEvent("depression_filler","Filled tile validation","metric","info","elapsed",validation_seconds);
+  LogEvent("depression_filler","Mosaic assembly","metric","info","elapsed",mosaic_seconds);
+  progress.finish();
 }
 
 // The combined mode references the filled tiles directly. The flat resolver
@@ -283,12 +305,16 @@ int main(int argc,char **argv){
     if(compression!="none" && compression!="deflate" && compression!="lzw" && compression!="zstd")
       throw std::runtime_error("Unsupported compression.");
     if(std::getenv("OMPI_COMM_WORLD_SIZE")) throw std::runtime_error("Launch conditioning directly, not through mpirun.");
+    Progress total("DEM conditioning",true,"conditioning");
     GDALAllRegister();
     auto source=OpenDEM(input);
     const Grid original=Geometry(*source);
     Grid padded(std::max(100,original.width),std::max(100,original.height));
     RequireDisk(scratch,CheckedBytes(padded.size,mode=="fill"?32:80,256ULL*1024*1024));
     RequireDisk(output.parent_path(),CheckedBytes(original.size,8,64ULL*1024*1024));
+    LogEvent("conditioning","Scratch resources","metric","info",
+      "Free scratch bytes: "+std::to_string(fs::space(scratch).available));
+    {
     TemporaryFolder work(scratch);
     setenv("OMP_NUM_THREADS","1",1);
     if(setenv("RICHDEM_IO_BLOCK_SIZE",std::to_string(io_block).c_str(),1)!=0)
@@ -314,6 +340,11 @@ int main(int argc,char **argv){
       if(workers>1) {args.push_back("--mpi");args.push_back("1");}
       Run(args,work.path());
     }
+    Progress cleanup("Cleaning conditioning scratch",true,"conditioning");
+    fs::remove_all(work.path());
+    cleanup.finish();
+    }
+    total.finish();
     return 0;
   } catch(const std::exception &error){
     LogEvent("conditioning","DEM conditioning","error","error",error.what());

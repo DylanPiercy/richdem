@@ -54,7 +54,10 @@ inline int ResolveMPI(int &argc,char **&argv,const fs::path &input,const fs::pat
     path.resize(length);
     MPI_Bcast(path.data(),length,MPI_CHAR,0,MPI_COMM_WORLD);
     ResolveShared(input,output,path,increment,tile,execution,validate,compression);
+    Progress cleanup("Cleaning flat resolver scratch",execution.leader());
     directory.reset();
+    execution.sync();
+    cleanup.finish();
     MPI_Finalize();
     return 0;
   } catch(const std::exception &error){
