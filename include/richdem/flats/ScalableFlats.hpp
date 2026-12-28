@@ -88,6 +88,8 @@ class TileGrid {
 struct Execution {
   int rank=0, ranks=1;
   void (*barrier)()=nullptr;
+  void (*send_block)(const double*,int)=nullptr;
+  void (*receive_block)(double*,int,int)=nullptr;
   bool leader() const{return rank==0;}
   void sync() const{
     std::atomic_thread_fence(std::memory_order_seq_cst);

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <richdem/common/DiskArray.hpp>
-#include <richdem/flats/ScalableFlats.hpp>
+#include <richdem/flats/ResolvedBlock.hpp>
 
 #ifdef USEGDAL
 #include <gdal_priv.h>
@@ -83,42 +83,49 @@ void ReadElevations(GDALDataset &source,Work &work){
 
 template<class Work>
 void WriteResolved(GDALDataset &source,const Work &work,const fs::path &output,double increment,bool validate=false,const std::string &compression="none"){
-  // Publish the GeoTIFF only after all writes have succeeded.
-  Progress progress("Writing and validating resolved DEM",true);
+  const auto &execution=work.execution;
+  Progress progress("Writing and validating resolved DEM",execution.leader());
   Index completed=0;
-  TemporaryFolder staging(fs::absolute(output).parent_path());
-  const auto temporary=staging.path()/"result.tif";
-  auto result=CreateDEM(temporary,work.grid,source,compression);
-  RasterBlocks(work.grid,[&](int x,int y,int w,int h){
-    std::vector<double> block(static_cast<size_t>(w)*h);
-    for(int r=0;r<h;++r)
-    for(int c=0;c<w;++c){
-      const Index p=static_cast<Index>(y+r)*work.grid.width+x+c;
-      const double z=work.resolved(p,increment);
-      if(!std::isfinite(z) || (z==work.nodata)!=(work.elevations[p]==work.nodata))
-        throw std::runtime_error("Flat resolution produced invalid elevation or NoData.");
-      if(validate && work.elevations[p]!=work.nodata){
-        bool drains=work.grid.edge(p);
-        work.grid.neighbours(p,[&](Index n){
-          if(work.elevations[n]==work.nodata){drains=true;return;}
-          const double neighbour=work.resolved(n,increment);
-          drains=drains || neighbour<z;
-          if(work.elevations[n]>work.elevations[p] && neighbour<=z)
-            throw std::runtime_error("Flat gradient would reverse an existing terrain slope.");
-        });
-        if(!drains) throw std::runtime_error("Unresolved interior flat or depression.");
+  std::unique_ptr<TemporaryFolder> staging;
+  DatasetPtr result(nullptr,GDALClose);
+  fs::path temporary;
+  if(execution.leader()){
+    staging=std::make_unique<TemporaryFolder>(fs::absolute(output).parent_path());
+    temporary=staging->path()/"result.tif";
+    result=CreateDEM(temporary,work.grid,source,compression);
+  }
+  const TileGrid blocks(work.grid,512);
+  // Each rank computes one independent block per batch. Only rank zero writes
+  // the GeoTIFF, in raster order, keeping memory bounded and GDAL single-writer.
+  for(Index base=0;base<blocks.size();base+=execution.ranks){
+    const Index index=base+execution.rank;
+    if(index<blocks.size()){
+      auto block=CalculateResolvedBlock(work,blocks[index],increment,validate);
+      if(!execution.leader()){
+        execution.send_block(block.data(),static_cast<int>(block.size()));
+      } else {
+        for(int rank=0;rank<execution.ranks && base+rank<blocks.size();++rank){
+          const auto [x,y,w,h]=blocks[base+rank];
+          if(rank){
+            block.resize(static_cast<size_t>(w)*h);
+            execution.receive_block(block.data(),static_cast<int>(block.size()),rank);
+          }
+          if(result->GetRasterBand(1)->RasterIO(GF_Write,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
+            throw std::runtime_error("Could not write resolved elevation block.");
+          completed+=static_cast<Index>(w)*h;
+          progress.update(completed,work.grid.size,"cells");
+        }
       }
-      block[static_cast<size_t>(r)*w+c]=z;
     }
-    if(result->GetRasterBand(1)->RasterIO(GF_Write,x,y,w,h,block.data(),w,h,GDT_Float64,0,0)!=CE_None)
-      throw std::runtime_error("Could not write resolved elevation block.");
-    completed+=static_cast<Index>(w)*h;
-    progress.update(completed,work.grid.size,"cells");
-  });
-  CPLErrorReset();
-  result.reset();
-  if(CPLGetLastErrorType()>=CE_Failure) throw std::runtime_error("Could not close resolved GeoTIFF.");
-  fs::rename(temporary,output);
+  }
+  // All blocks must pass worker validation before publishing.
+  execution.sync();
+  if(execution.leader()){
+    CPLErrorReset();
+    result.reset();
+    if(CPLGetLastErrorType()>=CE_Failure) throw std::runtime_error("Could not close resolved GeoTIFF.");
+    fs::rename(temporary,output);
+  }
   progress.finish();
 }
 
@@ -144,9 +151,7 @@ inline void ResolveShared(const fs::path &input,const fs::path &output,const fs:
   Progress resolution("Resolving flats",execution.leader());
   work->run();
   resolution.finish();
-  if(execution.leader()){
-    WriteResolved(*source,*work,output,increment,validate,compression);
-  }
+  WriteResolved(*source,*work,output,increment,validate,compression);
   work.reset();
   execution.sync();
 }
