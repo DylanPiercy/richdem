@@ -245,7 +245,8 @@ class Workspace {
   void reconcile(){
     // Merge the right and bottom seams, including diagonal neighbours.
     // Only the coordinator modifies the union forest in this phase.
-    Progress seams("Reconciling tile seams",true);
+    Progress seams("Reconciling tile seams",execution.leader());
+    if(execution.leader()){
     for(Index i=0;i<tiles.size();++i){
       const auto tile=tiles[i];
       auto seam=[&](Index p){
@@ -265,19 +266,42 @@ class Workspace {
           seam(static_cast<Index>(y)*grid.width+tile.x);
       seams.update(i+1,tiles.size(),"tiles");
     }
+    }
+    execution.sync();
     seams.finish();
     // Flatten labels once the global union forest is complete. Retain only
     // components with a true low-edge seed, not fictitious tile edge outlets.
+    // The union forest is now complete and only its pointers are shortened.
+    // A pointer observed before or after shortening reaches the same root.
+    // All concurrent reads and writes of labels use atomic operations here.
     auto scan=[&](const std::string &name,auto operation){
-      Progress progress(name,true);
-      for(Index p=0;p<grid.size;++p){
-        operation(p);
-        if((p&((Index(1)<<20)-1))==0) progress.update(p+1,grid.size,"cells");
+      Progress progress(name,execution.leader());
+      const auto [begin,end]=execution.range(0,grid.size);
+      constexpr Index chunk=Index(1)<<20;
+      for(Index base=begin;base<end;){
+        const Index stop=base+std::min(chunk,end-base);
+        #pragma omp parallel for schedule(static)
+        for(Index p=base;p<stop;++p) operation(p);
+        base=stop;
+        progress.update(base-begin,end-begin,"coordinator cells");
       }
+      execution.sync();
       progress.finish();
     };
-    scan("Flattening global component labels",[&](Index p){if(labels[p]) labels[p]=root(labels[p]);});
-    scan("Identifying drainable components",[&](Index p){if(labels[p] && (edges[p]&Low)) maximum[labels[p]-1]=1;});
+    scan("Flattening global component labels",[&](Index p){
+      Index label=__atomic_load_n(&labels[p],__ATOMIC_RELAXED);
+      if(!label) return;
+      for(;;){
+        const Index parent=__atomic_load_n(&labels[label-1],__ATOMIC_RELAXED);
+        if(parent==label) break;
+        label=parent;
+      }
+      __atomic_store_n(&labels[p],label,__ATOMIC_RELAXED);
+    });
+    scan("Identifying drainable components",[&](Index p){
+      if(labels[p] && (edges[p]&Low))
+        __atomic_store_n(&maximum[labels[p]-1],Distance(1),__ATOMIC_RELAXED);
+    });
     scan("Removing undrainable labels",[&](Index p){if(labels[p] && !maximum[labels[p]-1]) labels[p]=0;});
     scan("Resetting component maxima",[&](Index p){maximum[p]=0;});
   }
@@ -285,7 +309,7 @@ class Workspace {
   void label(){
     localComponents();
     Progress progress("Global component reconciliation",execution.leader());
-    if(execution.leader()) reconcile();
+    reconcile();
     execution.sync();
     progress.finish();
   }
