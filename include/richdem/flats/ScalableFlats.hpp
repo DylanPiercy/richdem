@@ -1,6 +1,7 @@
 #pragma once
 
 #include <richdem/common/ResourceChecks.hpp>
+#include <richdem/common/ConditioningLog.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -107,34 +108,37 @@ struct Execution {
 class Progress {
   using Clock=std::chrono::steady_clock;
   const bool enabled_;
-  const std::string name_;
+  const std::string name_,component_;
   const Clock::time_point start_=Clock::now();
   Clock::time_point last_=start_;
+  Index done_=0,total_=0;
+  std::string unit_;
+  bool dynamic_=false;
 
-  void log(const std::string &message,Clock::time_point now) const{
-    std::ostringstream line;
-    line<<"[Flat Resolver] "<<name_<<": "<<message<<" ("
-        <<std::fixed<<std::setprecision(1)
-        <<std::chrono::duration<double>(now-start_).count()<<" s)";
-    std::cout<<line.str()<<std::endl;
+  void log(const std::string &event,const std::string &message,Clock::time_point now) const{
+    LogEvent(component_,name_,event,"info",message,
+             std::chrono::duration<double>(now-start_).count(),done_,total_,unit_,dynamic_);
   }
  public:
-  Progress(const std::string &name,bool enabled):enabled_(enabled),name_(name){
-    if(enabled_) log("started",start_);
+  Progress(const std::string &name,bool enabled,const std::string &component="flat_resolver"):
+    enabled_(enabled),name_(name),component_(component){
+    if(enabled_) log("start","started",start_);
   }
   void update(Index done,Index total,const char *unit,bool dynamic=false){
     if(!enabled_) return;
+    const bool first=unit_.empty();
+    done_=done;total_=total;unit_=unit;dynamic_=dynamic;
     const auto now=Clock::now();
-    if(now-last_<std::chrono::seconds(10)) return;
+    if(!first && now-last_<std::chrono::seconds(10)) return;
     last_=now;
     std::ostringstream status;
     status<<done<<" / "<<total<<" "<<unit;
     if(!dynamic && total) status<<" ("<<std::fixed<<std::setprecision(1)
                                 <<100.0*done/total<<"%)";
-    log(status.str(),now);
+    log("progress",status.str(),now);
   }
   void finish() const{
-    if(enabled_) log("completed",Clock::now());
+    if(enabled_) log("complete","completed",Clock::now());
   }
 };
 

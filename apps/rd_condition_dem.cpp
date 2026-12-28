@@ -1,6 +1,8 @@
 #include <richdem/flats/ScalableGeoTIFF.hpp>
 
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -14,21 +16,80 @@ using namespace richdem::scalable;
 #ifdef USEGDAL
 #include <vrtdataset.h>
 
-static void Run(std::vector<std::string> args,const fs::path &cwd){
+// Capture the legacy MPI executable without discarding any native lines.
+static void Run(std::vector<std::string> args,const fs::path &cwd,uint64_t total=0){
+  const bool filling=total>0;
   std::vector<char*> raw;
   for(auto &arg:args) raw.push_back(arg.data());
   raw.push_back(nullptr);
+  int pipes[2];
+  if(pipe(pipes)!=0) throw std::runtime_error("Could not create child log pipe.");
   const pid_t child=fork();
-  if(child<0) throw std::runtime_error("Could not launch RichDEM process.");
+  if(child<0){
+    close(pipes[0]);close(pipes[1]);
+    throw std::runtime_error("Could not launch RichDEM process.");
+  }
   if(child==0){
+    close(pipes[0]);
+    if(dup2(pipes[1],STDOUT_FILENO)<0 || dup2(pipes[1],STDERR_FILENO)<0) _exit(126);
+    close(pipes[1]);
     if(chdir(cwd.c_str())!=0) _exit(126);
     execvp(raw[0],raw.data());
     _exit(127);
   }
+  close(pipes[1]);
+  FILE *stream=fdopen(pipes[0],"r");
+  char *buffer=nullptr;
+  size_t capacity=0;
+  const auto start=std::chrono::steady_clock::now();
+  auto last_progress=start-std::chrono::seconds(10);
+  if(stream){
+    ssize_t length;
+    while((length=getline(&buffer,&capacity,stream))>=0){
+      std::string line(buffer,static_cast<size_t>(length));
+      if(!line.empty() && line.back()=='\n') line.pop_back();
+      if(!line.empty() && line.back()=='\r') line.pop_back();
+      const std::string component=filling?"depression_filler":"flat_resolver";
+      // Structured flat events are already filtered by the producing process.
+      if(JSONLogs() && line.rfind("{\"schema\":\"richdem.conditioning.v1\"",0)==0){
+        std::cout<<line<<std::endl;
+      } else {
+        const bool warning=line.find("Warning")!=std::string::npos || line.find("WARNING")!=std::string::npos;
+        const bool error=line.find("failed")!=std::string::npos || line.find("ERROR")!=std::string::npos ||
+                         line.find("Error")!=std::string::npos || line.find("MPI_ABORT")!=std::string::npos;
+        const bool metric=line.rfind("t ",0)==0 || line.rfind("r ",0)==0;
+        const bool native_progress=!filling && line.rfind("[Flat Resolver]",0)==0;
+        const std::string level=error?"error":warning?"warning":(metric || native_progress)?"info":"debug";
+        if(JSONLogs()) LogEvent(component,"Native output","raw",level,line);
+        else if(LogEnabled(level)) std::cout<<line<<std::endl;
+      }
+      if(filling){
+        // The legacy producer reports a countdown. Dispatch is not completion.
+        const std::string prefix="p Jobs left to receive = ";
+        if(line.rfind(prefix,0)==0){
+          try {
+            const auto left=static_cast<uint64_t>(std::stoull(line.substr(prefix.size())));
+            if(left>total) continue;
+            const auto now=std::chrono::steady_clock::now();
+            // Every original countdown line is retained at DEBUG. Limit
+            // structured display updates to avoid overwhelming the console.
+            if(left && now-last_progress<std::chrono::seconds(1)) continue;
+            last_progress=now;
+            const double elapsed=std::chrono::duration<double>(now-start).count();
+            LogEvent(component,"Collecting filled tiles",left?"progress":"complete","info",
+                     std::to_string(total-left)+" / "+std::to_string(total)+" tiles",
+                     elapsed,total-left,total,"tiles");
+          } catch(const std::invalid_argument &){} catch(const std::out_of_range &){}
+        }
+      }
+    }
+    free(buffer);
+    fclose(stream);
+  } else close(pipes[0]);
   int status=0;
   pid_t finished;
   do {finished=waitpid(child,&status,0);} while(finished<0 && errno==EINTR);
-  if(finished<0 || !WIFEXITED(status) || WEXITSTATUS(status)!=0)
+  if(!stream || finished<0 || !WIFEXITED(status) || WEXITSTATUS(status)!=0)
     throw std::runtime_error("RichDEM child failed: "+args[0]+
       (finished>=0 && WIFSIGNALED(status)?" (signal "+std::to_string(WTERMSIG(status))+")":
        (finished>=0 && WIFEXITED(status)?" (exit "+std::to_string(WEXITSTATUS(status))+")":"")));
@@ -99,7 +160,9 @@ static fs::path FillToTiles(const fs::path &input,const fs::path &work,int tile,
   const auto pattern=work/"filled-%n.tif";
   Run({"mpirun","--oversubscribe","-n",std::to_string(workers+1),
        Executable("../programs/parallel_priority_flood","parallel_pf.exe").string(),
-       "one","@evict",fill_input.string(),pattern.string(),"-w",std::to_string(width),"-h",std::to_string(height)},work);
+       "one","@evict",fill_input.string(),pattern.string(),"-w",std::to_string(width),"-h",std::to_string(height)},work,
+       ((static_cast<Index>(padded.width)+width-1)/width)*
+       ((static_cast<Index>(padded.height)+height-1)/height));
   return pattern;
 }
 
@@ -176,7 +239,7 @@ static void Mosaic(GDALDataset &source,Grid padded,int width,int height,const fs
 int main(int argc,char **argv){
   if(argc==2 && std::string(argv[1])=="--help"){
     std::cout<<"rd_condition_dem.exe INPUT OUTPUT --mode fill|flats|both --work-dir DIR "
-      "[--workers N] [--tile-size N] [--io-block-size N] [--zero-increment VALUE] [--compression NAME]\n";
+      "[--workers N] [--tile-size N] [--io-block-size N] [--log-level debug|info|warning|error] [--log-format human|jsonl] [--zero-increment VALUE] [--compression NAME]\n";
     return 0;
   }
 #ifndef USEGDAL
@@ -195,7 +258,13 @@ int main(int argc,char **argv){
       const std::string key=argv[i],value=argv[i+1];
       if(key=="--mode") mode=value;
       else if(key=="--work-dir") scratch=fs::absolute(value);
-      else if(key=="--io-block-size") io_block=ParseIOBlockSize(value);
+      else if(key=="--log-level"){
+        LogPriority(value);
+        if(setenv("RICHDEM_LOG_LEVEL",value.c_str(),1)!=0) throw std::runtime_error("Could not configure log level.");
+      } else if(key=="--log-format"){
+        if(value!="human" && value!="jsonl") throw std::runtime_error("Invalid log format.");
+        if(setenv("RICHDEM_LOG_FORMAT",value.c_str(),1)!=0) throw std::runtime_error("Could not configure log format.");
+      } else if(key=="--io-block-size") io_block=ParseIOBlockSize(value);
       else if(key=="--zero-increment"){
         size_t parsed=0;
         const double z=std::stod(value,&parsed);
@@ -247,7 +316,7 @@ int main(int argc,char **argv){
     }
     return 0;
   } catch(const std::exception &error){
-    std::cerr<<"DEM conditioning failed: "<<error.what()<<'\n';
+    LogEvent("conditioning","DEM conditioning","error","error",error.what());
     return 1;
   }
 #endif
